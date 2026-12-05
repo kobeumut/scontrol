@@ -111,7 +111,49 @@ export type ComposeProject = {
   server_id?: string;
   /** False for a service that predates layering: nothing is inherited until its variables are saved. */
   env_layered: boolean;
+  /** Vertical scaling: limits on every container from the next deployment on; null = none set by the panel. */
+  resource_limits?: ResourceLimits | null;
   created_at: string; updated_at: string;
+};
+
+/** Memory in MiB, CPU in thousandths of a core. */
+export type ResourceLimits = { memory_mb: number; cpu_millis: number };
+
+/** One resource unit; memory is chosen in whole units (mirrors `panel_core::resources::RESOURCE_UNIT_MB`). */
+export const RESOURCE_UNIT_MB = 128;
+export const MAX_SERVICE_MEMORY_MB = 65536;
+
+export const formatMemory = (mb: number) => mb >= 1024 && mb % 1024 === 0 ? `${mb / 1024} GiB` : `${mb} MiB`;
+export const formatCpu = (millis: number) => `${(millis / 1000).toLocaleString(undefined, { maximumFractionDigits: 3 })} CPU`;
+
+export type LifecycleAction = 'start' | 'stop' | 'restart';
+
+/** What an environment start/stop/restart did to each service. */
+export type LifecycleReport = {
+  action: LifecycleAction; environment_id: string; succeeded: number; skipped: number; failed: number;
+  services: { service_id: string; name: string; slug: string; server_id: string; outcome: 'succeeded' | 'skipped' | 'failed'; message: string | null }[];
+};
+
+/** `GET /projects/:id/environments/:environment_id/summary`: one answer for the project page. */
+export type EnvironmentSummary = {
+  environment: Omit<Environment, 'service_count'>;
+  services: {
+    id: string; name: string; slug: string; kind: ComposeSource['kind']; status: DeploymentStatus;
+    server_id: string; server_name: string | null; description: string; tags: string[];
+    domains: { domain: string; service_name: string; https: boolean }[];
+    last_deployment: { id: string; status: DeploymentStatus; trigger: string; commit_sha: string | null; queued_at: string; finished_at: string | null } | null;
+    memory_mb: number | null; cpu_millis: number | null; limit_source: 'panel' | 'spec' | 'none';
+  }[];
+  totals: {
+    services: number; running: number; stopped: number; failed: number; deploying: number; domains: number;
+    memory_mb: number; memory_units: number; cpu_millis: number; unlimited: number;
+  };
+};
+
+export type CloneResult = {
+  environment: Omit<Environment, 'service_count'>;
+  services: { source_id: string; id: string; name: string; slug: string; needs_git_credentials: boolean }[];
+  deployments: Deployment[];
 };
 
 /** A CI token that can only queue a deployment of one service; the secret itself is shown once, at creation. */

@@ -1,7 +1,8 @@
 import { FormEvent, useEffect, useState } from 'react';
 import {
-  api, ComposeProject, DATABASE_ENGINE_LABELS, DatabaseService, Deployment, Domain, Environment, formatTime, kindLabel,
-  LOCAL_SERVER_ID, Project, Server, ServiceInfo, sourceDetail, timeAgo, useApi,
+  api, CloneResult, ComposeProject, DATABASE_ENGINE_LABELS, DatabaseService, Environment, EnvironmentSummary, formatCpu,
+  formatMemory, formatTime, kindLabel, LifecycleAction, LifecycleReport, LOCAL_SERVER_ID, Project, Server, ServiceInfo,
+  sourceDetail, timeAgo, useApi,
 } from './api';
 import { LayeredVariables } from './Variables';
 import { Tags } from './ui';
@@ -167,7 +168,8 @@ function ProjectDetail({ project, onBack, onChanged, ...navigation }: { project:
       </form>
     </div>
 
-    {environment && <EnvironmentContents key={environment.id} environment={environment}
+    {environment && <EnvironmentContents key={environment.id} projectId={project.id} environment={environment}
+      onCloned={(id) => { onChanged(); setEnvId(id); }}
       services={services.data?.filter((s) => s.environment_id === environment.id)} loading={services.loading} error={services.error}
       databases={databases.data} servers={servers.data} {...navigation} />}
 
@@ -190,10 +192,13 @@ function ProjectDetail({ project, onBack, onChanged, ...navigation }: { project:
 }
 
 /** Everything that runs in one environment: services, then databases, each one click from its detail. */
-function EnvironmentContents({ environment, services, loading, error, databases, servers, onOpenService, onOpenDatabase, onAdd }: {
-  environment: Environment; services?: ComposeProject[]; loading: boolean; error?: string;
+function EnvironmentContents({ projectId, environment, onCloned, services, loading, error, databases, servers, onOpenService, onOpenDatabase, onAdd }: {
+  projectId: string; environment: Environment; onCloned: (environmentId: string) => void;
+  services?: ComposeProject[]; loading: boolean; error?: string;
   databases?: DatabaseService[]; servers?: Server[];
 } & Navigation) {
+  // Status, domains, last deployment and limits of every service in one request.
+  const summary = useApi<EnvironmentSummary>(`/projects/${projectId}/environments/${environment.id}/summary`, 5000);
   const apps = services?.filter((s) => s.source.kind !== 'database') ?? [];
   const dbs = services?.filter((s) => s.source.kind === 'database') ?? [];
   const serverName = (id?: string) => !id || id === LOCAL_SERVER_ID ? 'this host' : servers?.find((s) => s.id === id)?.name ?? 'remote server';
@@ -203,11 +208,21 @@ function EnvironmentContents({ environment, services, loading, error, databases,
     <button className="ghost" onClick={() => onAdd('databases', environment.id)}>Add database</button>
   </div>;
 
+  const totals = summary.data?.totals;
   return <div className="env-contents" role="tabpanel" aria-label={`${environment.name} environment`}>
     <div className="section-head">
       <h3 className="section-title">Running in {environment.name}</h3>
       {add}
     </div>
+    <EnvironmentActions projectId={projectId} environment={environment} onDone={summary.reload} onCloned={onCloned} />
+    {summary.error && <p className="state error">{summary.error}</p>}
+    {totals && totals.services > 0 && <p className="hint" aria-label="Environment totals">
+      {plural(totals.services, 'service')} · {totals.running} running · {totals.stopped} stopped
+      {totals.failed > 0 && <> · <span className="badge failed">{totals.failed} failed</span></>}
+      {totals.deploying > 0 && <> · <span className="badge running">{totals.deploying} deploying</span></>}
+      {' · '}reserved {formatMemory(totals.memory_mb)} ({plural(totals.memory_units, 'unit')} of 128 MiB){totals.cpu_millis > 0 && <>, {formatCpu(totals.cpu_millis)}</>}
+      {totals.unlimited > 0 && <> · {totals.unlimited} without a memory limit</>}
+    </p>}
     {!services && loading && <p className="state">Loading…</p>}
     {error && <p className="state error">{error}</p>}
     {services && apps.length === 0 && dbs.length === 0 && <div className="empty-state">
@@ -215,8 +230,9 @@ function EnvironmentContents({ environment, services, loading, error, databases,
       <p>Add a service (a Compose file, a Git repository, an image, or a static site), install a ready-made application from the template catalogue, or add a database. Whatever you add here inherits this environment’s variables.</p>
     </div>}
     {apps.length > 0 && <table className="stack-narrow services-overview" aria-label={`Services in ${environment.name}`}>
-      <thead><tr><th>Service</th><th>Type</th><th>Last deployment</th><th>Containers</th><th>Domains</th><th>Server</th></tr></thead>
-      <tbody>{apps.map((s) => <ServiceRow key={s.id} service={s} server={serverName(s.server_id)} onOpen={() => onOpenService(s.id)} />)}</tbody>
+      <thead><tr><th>Service</th><th>Type</th><th>Last deployment</th><th>Containers</th><th>Resources</th><th>Domains</th><th>Server</th></tr></thead>
+      <tbody>{apps.map((s) => <ServiceRow key={s.id} service={s} summary={summary.data?.services.find((x) => x.id === s.id)}
+        server={serverName(s.server_id)} onOpen={() => onOpenService(s.id)} />)}</tbody>
     </table>}
     {dbs.length > 0 && <>
       <h4 className="subhead">Databases</h4>
@@ -238,16 +254,78 @@ function EnvironmentContents({ environment, services, loading, error, databases,
   </div>;
 }
 
+/** Start, stop, or restart everything in the environment, or copy it into a new one. */
+function EnvironmentActions({ projectId, environment, onDone, onCloned }: {
+  projectId: string; environment: Environment; onDone: () => void; onCloned: (environmentId: string) => void;
+}) {
+  const base = `/projects/${projectId}/environments/${environment.id}`;
+  const [busy, setBusy] = useState<string>();
+  const [error, setError] = useState<string>();
+  const [report, setReport] = useState<LifecycleReport>();
+  const [cloning, setCloning] = useState(false);
+  const [cloneName, setCloneName] = useState(`${environment.name} copy`);
+  const [cloneDeploy, setCloneDeploy] = useState(false);
+  const [cloned, setCloned] = useState<CloneResult>();
+
+  const act = async (action: LifecycleAction) => {
+    if (action === 'stop' && !window.confirm(`Stop every service in ${environment.name}? Containers and data are kept.`)) return;
+    setBusy(action); setError(undefined); setReport(undefined);
+    try { setReport(await api<LifecycleReport>(`${base}/${action}`, { method: 'POST' })); onDone(); }
+    catch (e) { setError((e as Error).message); }
+    finally { setBusy(undefined); }
+  };
+  const clone = async (event: FormEvent) => {
+    event.preventDefault();
+    setBusy('clone'); setError(undefined); setCloned(undefined);
+    try {
+      const result = await api<CloneResult>(`${base}/clone`, { method: 'POST', body: { name: cloneName.trim(), deploy: cloneDeploy } });
+      setCloned(result); setCloning(false);
+      onCloned(result.environment.id);
+    } catch (e) { setError((e as Error).message); }
+    finally { setBusy(undefined); }
+  };
+  const verb: Record<LifecycleAction, string> = { start: 'Started', stop: 'Stopped', restart: 'Restarted' };
+
+  return <div className="env-actions">
+    <div className="toolbar" role="group" aria-label={`${environment.name} actions`}>
+      <button className="ghost" disabled={!!busy || environment.service_count === 0} onClick={() => act('start')}>{busy === 'start' ? 'Starting…' : 'Start all'}</button>
+      <button className="ghost" disabled={!!busy || environment.service_count === 0} onClick={() => act('stop')}>{busy === 'stop' ? 'Stopping…' : 'Stop all'}</button>
+      <button className="ghost" disabled={!!busy || environment.service_count === 0} onClick={() => act('restart')}>{busy === 'restart' ? 'Restarting…' : 'Restart all'}</button>
+      <button className="ghost" disabled={!!busy} onClick={() => setCloning((c) => !c)}>{cloning ? 'Cancel clone' : 'Clone environment'}</button>
+    </div>
+    {cloning && <form className="card" onSubmit={clone} aria-label="Clone environment">
+      <label>New environment name<input required maxLength={100} value={cloneName} onChange={(e) => setCloneName(e.target.value)} /></label>
+      <label className="check"><input type="checkbox" checked={cloneDeploy} onChange={(e) => setCloneDeploy(e.target.checked)} /> Deploy the copies right away</label>
+      <p className="hint">Copies every service definition and the variables of this environment and its services (values stay write-only). Domains, volumes and data, deployments, webhooks, deploy keys and Git tokens are not copied; databases get new credentials. Each copy stays on its original’s server.</p>
+      <button className="action" disabled={!!busy || !cloneName.trim()}>{busy === 'clone' ? 'Cloning…' : 'Clone'}</button>
+    </form>}
+    {error && <p className="state error" role="alert">{error}</p>}
+    {cloned && <p className="state" role="status">Created {cloned.environment.name} with {plural(cloned.services.length, 'service')}
+      {cloned.deployments.length > 0 && <>, {plural(cloned.deployments.length, 'deployment')} queued</>}.
+      {cloned.services.some((s) => s.needs_git_credentials) && <> Set the Git deploy key or token again on: {cloned.services.filter((s) => s.needs_git_credentials).map((s) => s.slug).join(', ')}.</>}</p>}
+    {report && <div role="status" aria-label="Environment action result">
+      <p className="state">{verb[report.action]} {report.succeeded} · skipped {report.skipped} · failed {report.failed}</p>
+      {report.services.some((r) => r.outcome !== 'succeeded') && <ul className="small">
+        {report.services.filter((r) => r.outcome !== 'succeeded').map((r) => <li key={r.service_id}>
+          <span className={`badge ${r.outcome === 'failed' ? 'failed' : 'stopped'}`}>{r.outcome}</span> <span className="mono">{r.slug}</span>{r.message && <> — {r.message}</>}
+        </li>)}
+      </ul>}
+    </div>}
+  </div>;
+}
+
+type ServiceSummary = EnvironmentSummary['services'][number];
+
 /** One service of an environment, with what its detail page would otherwise have to be opened for. */
-function ServiceRow({ service, server, onOpen }: { service: ComposeProject; server: string; onOpen: () => void }) {
+function ServiceRow({ service, summary, server, onOpen }: { service: ComposeProject; summary?: ServiceSummary; server: string; onOpen: () => void }) {
   const isStatic = service.source.kind === 'static';
+  const status = summary?.status ?? service.status;
+  // Live container state still comes from the agent of the service's server.
   const containers = useApi<ServiceInfo[]>(isStatic ? null : `/compose-projects/${service.id}/services`, 15000);
-  const domains = useApi<Domain[]>(`/compose-projects/${service.id}/domains`);
-  const deployments = useApi<Deployment[]>(`/compose-projects/${service.id}/deployments`);
-  const reloadContainers = containers.reload, reloadDeployments = deployments.reload;
-  useEffect(() => { reloadContainers(); reloadDeployments(); }, [service.status, reloadContainers, reloadDeployments]);
-  const latest = deployments.data?.[0];
-  const neverDeployed = deployments.data !== undefined && !latest;
+  const reloadContainers = containers.reload;
+  useEffect(() => { reloadContainers(); }, [status, reloadContainers]);
+  const latest = summary?.last_deployment;
+  const neverDeployed = summary !== undefined && !latest;
   const up = containers.data?.filter((c) => c.state === 'running' && c.health !== 'unhealthy').length ?? 0;
   const all = containers.data?.length ?? 0;
 
@@ -255,11 +333,10 @@ function ServiceRow({ service, server, onOpen }: { service: ComposeProject; serv
     <td data-label="Service"><button className="link strong" onClick={onOpen}>{service.name}</button><div className="mono small muted">{service.slug}</div>
       {service.description && <div className="small muted row-note wrap-anywhere">{service.description.length > 120 ? `${service.description.slice(0, 120)}…` : service.description}</div>}
       <Tags tags={service.tags} /></td>
-    {/* Services installed before the template was recorded are recognised by their first deployment. */}
-    <td data-label="Type">{service.template_id ? `Template · ${service.template_id} · ` : deployments.data?.some((d) => d.trigger === 'template') ? 'Template · ' : ''}{kindLabel(service.source)}<div className="small muted wrap-anywhere">{sourceDetail(service.source)}</div></td>
+    <td data-label="Type">{service.template_id ? `Template · ${service.template_id} · ` : latest?.trigger === 'template' ? 'Template · ' : ''}{kindLabel(service.source)}<div className="small muted wrap-anywhere">{sourceDetail(service.source)}</div></td>
     <td data-label="Last deployment">{neverDeployed
       ? <span className="badge stopped">not deployed</span>
-      : <><span className={`badge ${service.status}`}>{service.status}</span>
+      : <><span className={`badge ${status}`}>{status}</span>
         {latest && <div className="small muted" title={formatTime(latest.finished_at ?? latest.queued_at)}>{timeAgo(latest.finished_at ?? latest.queued_at)} · {latest.trigger}</div>}</>}</td>
     <td data-label="Containers">{isStatic ? <span className="small muted">none (served by Nginx)</span>
       : containers.error ? <span className="small muted" title={containers.error}>unavailable</span>
@@ -267,9 +344,13 @@ function ServiceRow({ service, server, onOpen }: { service: ComposeProject; serv
       : all === 0 ? <span className="small muted">none running</span>
       : <><span className={`badge ${up === all ? 'succeeded' : 'failed'}`}>{up}/{all} running</span>
         <div className="small muted wrap-anywhere">{[...new Set(containers.data.map((c) => c.name))].join(', ')}</div></>}</td>
-    <td data-label="Domains">{!domains.data ? <span className="small muted">{domains.error ? 'unavailable' : '…'}</span>
-      : domains.data.length === 0 ? <span className="small muted">none</span>
-      : domains.data.map((d) => <a key={d.id} className="domain-link" href={`${d.https ? 'https' : 'http'}://${d.domain}`} target="_blank" rel="noreferrer"
+    <td data-label="Resources" className="small">{isStatic ? <span className="muted">—</span>
+      : summary?.memory_mb ? <>{formatMemory(summary.memory_mb)}{summary.cpu_millis ? <> · {formatCpu(summary.cpu_millis)}</> : null}
+        {summary.limit_source === 'spec' && <div className="muted">from its spec</div>}</>
+      : <span className="muted">{summary ? 'no limit' : '…'}</span>}</td>
+    <td data-label="Domains">{!summary ? <span className="small muted">…</span>
+      : summary.domains.length === 0 ? <span className="small muted">none</span>
+      : summary.domains.map((d) => <a key={d.domain} className="domain-link" href={`${d.https ? 'https' : 'http'}://${d.domain}`} target="_blank" rel="noreferrer"
         onClick={(e) => e.stopPropagation()}>{d.domain}</a>)}</td>
     <td data-label="Server" className="small">{server}</td>
   </tr>;

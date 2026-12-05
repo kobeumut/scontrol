@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { Access } from './Access';
 import { Account } from './Account';
 import { AccessMe, api, ApiError, Capability, holdsGlobally, useApi, User } from './api';
+import { ApiDocs } from './ApiDocs';
 import { ApiKeys } from './ApiKeys';
 import { ComposeProjects } from './ComposeProjects';
 import { Databases } from './Databases';
@@ -50,7 +51,7 @@ function Login({ onSignedIn }: { onSignedIn: () => void }) {
 }
 
 type Tab = 'projects' | 'services' | 'templates' | 'databases' | 'backups' | 'observability' | 'monitoring'
-  | 'sites' | 'registries' | 'github' | 'notifications' | 'servers' | 'access' | 'keys' | 'account';
+  | 'sites' | 'registries' | 'github' | 'notifications' | 'servers' | 'access' | 'keys' | 'api' | 'account';
 
 /** Sidebar sections; `needs` hides an entry the signed-in user cannot use. */
 const NAV: { heading: string; items: { id: Tab; label: string; needs?: 'servers' | 'access' }[] }[] = [
@@ -66,7 +67,7 @@ const NAV: { heading: string; items: { id: Tab; label: string; needs?: 'servers'
     { id: 'registries', label: 'Registries' }, { id: 'github', label: 'GitHub Apps' }, { id: 'notifications', label: 'Notifications' },
     { id: 'servers', label: 'Servers', needs: 'servers' }, { id: 'access', label: 'Access', needs: 'access' },
   ] },
-  { heading: 'You', items: [{ id: 'keys', label: 'API keys' }, { id: 'account', label: 'Account' }] },
+  { heading: 'You', items: [{ id: 'keys', label: 'API keys' }, { id: 'api', label: 'API' }, { id: 'account', label: 'Account' }] },
 ];
 const ALL_TABS = NAV.flatMap((group) => group.items);
 
@@ -155,6 +156,7 @@ function App() {
             : active === 'servers' ? <Servers canManage={holdsGlobally(access.data, 'servers:manage')} />
             : active === 'access' ? <>{user.is_admin && <Users currentUserId={user.id} onChanged={() => setUsersVersion((v) => v + 1)} />}<Access key={usersVersion} /></>
             : active === 'keys' ? <ApiKeys me={access.data} />
+            : active === 'api' ? <ApiDocs onOpenKeys={() => go('keys')} />
             : active === 'observability' ? <Observability isAdmin={user.is_admin} docker={docker !== false} />
             : active === 'monitoring' ? <Monitoring docker={docker !== false} />
             : active === 'notifications' ? <Notifications />
