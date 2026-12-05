@@ -1405,5 +1405,34 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(failed.status, DeploymentStatus::Failed);
+
+        // So does a well-formed override of another repository, such as one
+        // written into the row by something that skipped the route's check.
+        let foreign = queue
+            .enqueue_token(&pool, project.id, &project.slug, token.id, None)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE compose_deployments SET image_override = 'evil.example/x:1' WHERE id = $1",
+        )
+        .bind(foreign.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let job = claim_for(&pool, project.id).await.unwrap();
+        run_job(
+            &pool,
+            &adapter,
+            &test_secrets(),
+            &test_support::github_apps(),
+            job,
+        )
+        .await;
+        assert!(adapter.deploys.lock().unwrap().is_empty());
+        let failed = compose_projects::find_deployment(&pool, project.id, foreign.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(failed.status, DeploymentStatus::Failed);
     }
 }

@@ -120,6 +120,13 @@ export type DeployToken = {
   expires_at: string | null; last_used_at: string | null; revoked_at: string | null; created_at: string;
 };
 
+/** An image reference without its tag and digest (`ghcr.io/org/app:1.0` → `ghcr.io/org/app`); mirrors the API. */
+export function imageRepository(image: string): string {
+  const name = image.split('@')[0];
+  const colon = name.lastIndexOf(':');
+  return colon >= 0 && !name.slice(colon).includes('/') ? name.slice(0, colon) : name;
+}
+
 /** Splits what was typed into tags: commas and spaces separate, case is folded. */
 export const parseTags = (text: string): string[] =>
   [...new Set(text.split(/[,\s]+/).map((tag) => tag.trim().toLowerCase()).filter(Boolean))];

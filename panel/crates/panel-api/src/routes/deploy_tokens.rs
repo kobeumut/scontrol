@@ -33,7 +33,9 @@ use uuid::Uuid;
 const MAX_DEPLOY_BODY: usize = 8 * 1024;
 
 /// Queued deployments one service may have before a token request is
-/// refused, so a leaked token cannot bury the queue.
+/// refused, so a leaked token cannot bury the queue. Like the token limit
+/// below, this is a soft guard: the count and the insert are separate
+/// statements, so a burst of simultaneous requests can overshoot it by a few.
 const MAX_QUEUED: i64 = 10;
 
 /// The token-authenticated endpoint, mounted at `/api/deploy-tokens`.
@@ -187,8 +189,10 @@ async fn revoke(
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct DeployBody {
-    /// Image to deploy this once, for an image application; checked like a
-    /// stored image (`caprover deploy -i`).
+    /// Image to deploy this once, for an image application (`caprover deploy
+    /// -i`). Checked like a stored image, and it may only change the tag or
+    /// digest of the service's own image: deploying a service is not
+    /// choosing what it runs (see `ComposeSource::with_image_override`).
     #[serde(default)]
     image: Option<String>,
     /// The service the caller thinks the token belongs to. The token alone
@@ -678,6 +682,12 @@ mod tests {
             (&app_token, r#"{"image": "Bad Image"}"#),
             (&app_token, r#"{"image": "-v /:/host alpine"}"#),
             (&app_token, r#"{"image": "user:pass@evil.example/app:1"}"#),
+            // ...and may only change the tag or digest of the service's own
+            // image (`ghcr.io/acme/shop`), never the repository.
+            (&app_token, r#"{"image": "evil.example/x:1"}"#),
+            (&app_token, r#"{"image": "ghcr.io/acme/other:1"}"#),
+            (&app_token, r#"{"image": "ghcr.io/acme/shop/sub:1"}"#),
+            (&app_token, r#"{"image": "shop:2.0"}"#),
         ] {
             let (status, _) = deploy_with(&w, token, Some(body)).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
@@ -719,6 +729,61 @@ mod tests {
             ComposeSource::Application(spec)
                 if matches!(&spec.build, panel_core::types::ApplicationBuild::Image { image } if image == "ghcr.io/acme/shop:1.0")
         ));
+
+        // A digest of the same repository, and the bare repository, are fine.
+        let by_digest = format!(
+            r#"{{"image": "ghcr.io/acme/shop@sha256:{}"}}"#,
+            "c".repeat(64)
+        );
+        assert_eq!(
+            deploy_with(&w, &app_token, Some(&by_digest)).await.0,
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(
+            deploy_with(&w, &app_token, Some(r#"{"image": "ghcr.io/acme/shop"}"#))
+                .await
+                .0,
+            StatusCode::ACCEPTED
+        );
+    }
+
+    /// Deploying is not choosing what runs: a `deployer` (who has neither
+    /// `services:create` nor `services:update`) cannot use a token to start
+    /// another image with the service's variables, volumes and domain.
+    #[tokio::test]
+    async fn a_deployer_cannot_point_a_token_at_another_image() {
+        let w = world().await;
+        let deployer = test_support::user(&w.state.db, false).await;
+        bind(&w, deployer.id, "deployer").await;
+        let cookie = test_support::session_cookie(&w.state, deployer.id).await;
+        let (status, created) = call(
+            &w.router,
+            Auth::Cookie(&cookie),
+            Method::POST,
+            &format!("/api/compose-projects/{}/deploy-tokens", w.image_app),
+            Some(r#"{"name": "mine"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let token = created["token"].as_str().unwrap().to_string();
+
+        for image in [
+            "evil.example/x:1",
+            "ghcr.io/acme/other:1",
+            "docker.io/library/alpine:3",
+            "alpine",
+        ] {
+            let body = json!({ "image": image }).to_string();
+            let (status, error) = deploy_with(&w, &token, Some(&body)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{image}: {error}");
+        }
+        assert_eq!(queued(&w, w.image_app).await, 0, "nothing was queued");
+
+        // What the token is for still works: a new tag of the same image.
+        let (status, _) =
+            deploy_with(&w, &token, Some(r#"{"image": "ghcr.io/acme/shop:2.0"}"#)).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(queued(&w, w.image_app).await, 1);
     }
 
     #[tokio::test]

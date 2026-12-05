@@ -4,7 +4,7 @@ import { placement, ServerSelect } from './Servers';
 import {
   api, ApplicationBuild, ApplicationSpec, BUILD_TOOL_LABELS, BuildTool, ComposeProject, ComposeSource,
   DATABASE_ENGINE_LABELS,
-  DeployToken, Deployment, DeploymentSnapshot, Domain, duration, formatTime, GitAccess, gitCheckout, GitHubApp, gitTransport, isActive, isGitHubHttps,
+  DeployToken, Deployment, DeploymentSnapshot, Domain, duration, formatTime, GitAccess, gitCheckout, GitHubApp, gitTransport, imageRepository, isActive, isGitHubHttps,
   kindLabel, LOCAL_SERVER_ID, LogChunk, parseTags, Project, Server, RestartPolicy, ServiceInfo, sourceLabel, StaticSiteSpec, timeAgo, useApi,
 } from './api';
 import { ScheduledJobs } from './ScheduledJobs';
@@ -551,7 +551,8 @@ function DeployTokens({ projectId, source }: { projectId: string; source: Compos
   const [created, setCreated] = useState<{ name: string; token: string }>();
   const [copied, setCopied] = useState(false);
   const action = useAction();
-  const imageApp = source.kind === 'application' && source.build.type === 'image';
+  const storedImage = source.kind === 'application' && source.build.type === 'image' ? source.build.image : undefined;
+  const imageApp = storedImage !== undefined;
   const endpoint = `${window.location.origin}/api/deploy-tokens/deploy`;
   const example = [
     `curl -fsS -X POST ${endpoint} \\`,
@@ -561,7 +562,7 @@ function DeployTokens({ projectId, source }: { projectId: string; source: Compos
     `curl -fsS -X POST ${endpoint} \\`,
     '  -H "Authorization: Bearer $SCONTROL_DEPLOY_TOKEN" \\',
     '  -H "Content-Type: application/json" \\',
-    '  -d \'{"image": "ghcr.io/org/app:1.2.3"}\'',
+    `  -d '{"image": "${imageRepository(storedImage ?? '')}:1.2.3"}'`,
   ].join('\n');
 
   const create = (event: FormEvent) => {
@@ -624,7 +625,7 @@ function DeployTokens({ projectId, source }: { projectId: string; source: Compos
     <p className="hint">Deploy from CI with the token in <span className="mono">SCONTROL_DEPLOY_TOKEN</span>:</p>
     <pre className="snippet" aria-label="Example deploy command">{example}</pre>
     {imageApp && <>
-      <p className="hint">This service runs an image. Name the image to deploy that one for this deployment only (the stored image is not changed):</p>
+      <p className="hint">This service runs <span className="mono">{storedImage}</span>. Name another tag or digest of the same image to deploy that one for this deployment only (the stored image is not changed). A different repository is refused, so a token can publish a new build but never run something else:</p>
       <pre className="snippet" aria-label="Example deploy command with an image">{imageExample}</pre>
     </>}
   </>;

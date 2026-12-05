@@ -209,16 +209,19 @@ test('a token for an image application can name the image to deploy once', async
   const app = await createService({ kind: 'application', build: { type: 'image', image: 'nginx:1.27-alpine' }, service_name: 'app' }, 'imgapp');
   await openService(app);
   await expect(section('Deploy tokens')).toBeVisible();
-  await expect(page.getByLabel('Example deploy command with an image')).toContainText('"image"');
+  await expect(page.getByLabel('Example deploy command with an image')).toContainText('"image": "nginx:1.2.3"');
+  await expect(page.getByText('A different repository is refused')).toBeVisible();
 
   const made = await page.request.post(`/api/compose-projects/${app.id}/deploy-tokens`, { data: { name: 'ci', expires_in_days: 30 } });
   expect(made.status()).toBe(201);
   const { token } = (await made.json()) as { token: string };
   const headers = { authorization: `Bearer ${token}` };
 
-  for (const image of ['', 'Not An Image', '-v /:/host alpine']) {
+  // Malformed images, and any image outside the service's own repository, are refused.
+  for (const image of ['', 'Not An Image', '-v /:/host alpine', 'evil.example/x:1', 'alpine:3', 'docker.io/library/nginx:1.27.1', 'nginx-other:1']) {
     expect((await request.post('/api/deploy-tokens/deploy', { headers, data: { image } })).status(), image).toBe(400);
   }
+  expect(((await (await page.request.get(`/api/compose-projects/${app.id}/deployments`)).json()) as unknown[]).length).toBe(0);
   const ok = await request.post('/api/deploy-tokens/deploy', { headers, data: { image: 'nginx:1.27.1-alpine' } });
   expect(ok.status()).toBe(202);
   // The service itself keeps the image it was created with.
