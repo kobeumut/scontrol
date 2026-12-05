@@ -238,6 +238,18 @@ pub async fn environment_variables(
     Ok((layers, variables))
 }
 
+/// The plaintext pairs of one layer, for copying them to another scope
+/// (environment clone), where they are sealed again under the new scope.
+/// Never returned, logged, or audited.
+pub async fn open_layer(
+    pool: &PgPool,
+    secrets: &SecretBox,
+    scope: EnvScope,
+) -> ApiResult<Vec<(String, String)>> {
+    let sealed = db::projects::layer_variables(pool, scope).await?;
+    Ok(open(secrets, scope, sealed)?)
+}
+
 /// The merged environment of a service and the overridden inherited values
 /// (for log masking). Plaintext lives only in memory, on its way to the
 /// agent.

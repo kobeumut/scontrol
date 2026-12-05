@@ -8,7 +8,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 /// An API key as the API shows it: never the secret or its hash.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct ApiKey {
     pub id: Uuid,
     pub user_id: Uuid,
@@ -16,6 +16,7 @@ pub struct ApiKey {
     pub name: String,
     /// The public part of the token (`sck_<prefix>_…`), to recognise it.
     pub prefix: String,
+    #[schema(value_type = Vec<Object>)]
     pub grants: Vec<Grant>,
     pub expires_at: Option<DateTime<Utc>>,
     pub last_used_at: Option<DateTime<Utc>>,

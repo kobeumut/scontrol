@@ -77,6 +77,26 @@ pub fn list_tool_defs() -> Vec<ToolDef> {
             input_schema: schema_for::<ComposeDeploymentLogInput>(),
         },
         ToolDef {
+            name: "environment_summary",
+            description: "Summarize an environment: its services with status, server, domains, last deployment, and resource limits, plus totals.",
+            input_schema: schema_for::<EnvironmentIdInput>(),
+        },
+        ToolDef {
+            name: "start_environment",
+            description: "Start the stopped containers of every service in an environment, each on its own server. Returns a per-service result; static sites, services with a deployment in progress, and never-deployed services are skipped.",
+            input_schema: schema_for::<EnvironmentIdInput>(),
+        },
+        ToolDef {
+            name: "stop_environment",
+            description: "Stop every service of an environment (containers and data are kept). Returns a per-service result.",
+            input_schema: schema_for::<EnvironmentIdInput>(),
+        },
+        ToolDef {
+            name: "restart_environment",
+            description: "Restart the containers of every service of an environment. Returns a per-service result.",
+            input_schema: schema_for::<EnvironmentIdInput>(),
+        },
+        ToolDef {
             name: "agent_capabilities",
             description:
                 "Report which optional features (docker, mail, antivirus) the agent has enabled.",
@@ -149,6 +169,47 @@ struct DeployComposeProjectInput {
 }
 
 #[derive(Deserialize, JsonSchema)]
+struct EnvironmentIdInput {
+    /// The environment (of a project), as listed by the projects API.
+    environment_id: Uuid,
+}
+
+/// Environment tools; API keys may call them (checked against their grants).
+const ENVIRONMENT_TOOLS: [&str; 4] = [
+    "environment_summary",
+    "start_environment",
+    "stop_environment",
+    "restart_environment",
+];
+
+/// The environment if the caller holds `permission` on it.
+async fn authorized_environment(
+    state: &AppState,
+    identity: &McpIdentity,
+    id: Uuid,
+    permission: Permission,
+) -> Result<(panel_core::types::Environment, String), String> {
+    let environment = db::projects::find_environment(&state.db, id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("environment not found")?;
+    let target = panel_core::rbac::Target::Environment {
+        project: environment.project_id,
+        environment: environment.id,
+    };
+    if !identity.authority.allows(permission, target) {
+        return Err(format!(
+            "permission denied: {permission} on this environment"
+        ));
+    }
+    let project = db::projects::find_by_id(&state.db, environment.project_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("project not found")?;
+    Ok((environment, project.slug))
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct ComposeDeploymentLogInput {
     project_id: Uuid,
     deployment_id: Uuid,
@@ -190,7 +251,11 @@ pub async fn call_tool(
     // Sites, databases, and the firewall act as the user's own account,
     // which an API key does not stand for; keys reach the Compose tools,
     // checked against their grants.
-    if identity.api_key_id.is_some() && !name.contains("compose") && name != "agent_capabilities" {
+    if identity.api_key_id.is_some()
+        && !name.contains("compose")
+        && !ENVIRONMENT_TOOLS.contains(&name)
+        && name != "agent_capabilities"
+    {
         return Err(format!("{name} is not available with an API key"));
     }
     match name {
@@ -352,6 +417,62 @@ pub async fn call_tool(
                 .await
                 .map_err(|e| e.to_string())?;
             Ok(json!({ "logs": logs }))
+        }
+        "environment_summary" => {
+            let input: EnvironmentIdInput =
+                serde_json::from_value(arguments).map_err(|e| e.to_string())?;
+            let (environment, _) = authorized_environment(
+                state,
+                identity,
+                input.environment_id,
+                Permission::ServicesRead,
+            )
+            .await?;
+            let summary = crate::services::environments::summary(state, environment)
+                .await
+                .map_err(|e| crate::services::environments::public_message(&e))?;
+            serde_json::to_value(summary).map_err(|e| e.to_string())
+        }
+        "start_environment" | "stop_environment" | "restart_environment" => {
+            use crate::services::environments::{public_message, run_lifecycle, LifecycleAction};
+            let input: EnvironmentIdInput =
+                serde_json::from_value(arguments).map_err(|e| e.to_string())?;
+            let (environment, project_slug) = authorized_environment(
+                state,
+                identity,
+                input.environment_id,
+                Permission::ServicesDeploy,
+            )
+            .await?;
+            let action = match name {
+                "start_environment" => LifecycleAction::Start,
+                "stop_environment" => LifecycleAction::Stop,
+                _ => LifecycleAction::Restart,
+            };
+            let report = run_lifecycle(state, environment.id, action)
+                .await
+                .map_err(|e| public_message(&e))?;
+            db::audit::record(
+                &state.db,
+                Some(actor_user_id),
+                if identity.api_key_id.is_some() {
+                    "mcp_api_key"
+                } else {
+                    "mcp"
+                },
+                &format!("environment_{}", action.as_str()),
+                Some(&project_slug),
+                json!({
+                    "project_id": environment.project_id,
+                    "environment_id": environment.id,
+                    "succeeded": report.succeeded,
+                    "skipped": report.skipped,
+                    "failed": report.failed,
+                }),
+            )
+            .await
+            .ok();
+            serde_json::to_value(report).map_err(|e| e.to_string())
         }
         "deploy_compose_project" => {
             let input: DeployComposeProjectInput =

@@ -1,4 +1,5 @@
 use chrono::{DateTime, Utc};
+use panel_core::previews::ResourceLimits;
 use panel_core::types::{
     ComposeDomain, ComposeProject, ComposeSource, DeploymentInfo, DeploymentSnapshot,
     DeploymentStatus,
@@ -20,6 +21,8 @@ struct ProjectRecord {
     description: String,
     tags: Vec<String>,
     template_id: Option<String>,
+    memory_mb: Option<i32>,
+    cpu_millis: Option<i32>,
     status: String,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
@@ -39,6 +42,13 @@ impl ProjectRecord {
             description: self.description,
             tags: self.tags,
             template_id: self.template_id,
+            resource_limits: match (self.memory_mb, self.cpu_millis) {
+                (Some(memory_mb), Some(cpu_millis)) => Some(ResourceLimits {
+                    memory_mb: u32::try_from(memory_mb)?,
+                    cpu_millis: u32::try_from(cpu_millis)?,
+                }),
+                _ => None,
+            },
             status: DeploymentStatus::from_str(&self.status).map_err(anyhow::Error::msg)?,
             created_at: self.created_at,
             updated_at: self.updated_at,
@@ -164,7 +174,7 @@ pub async fn create_in(
                (id, name, slug, owner_user_id, environment_id, env_layered, source)
            VALUES ($1, $2, $3, $4, $5, TRUE, $6)
            RETURNING id, name, slug, owner_user_id, environment_id, env_layered, server_id, source,
-                     description, tags, template_id, status, created_at, updated_at"#,
+                     description, tags, template_id, memory_mb, cpu_millis, status, created_at, updated_at"#,
         id,
         name,
         slug,
@@ -180,7 +190,7 @@ pub async fn create_in(
 pub async fn find_by_id(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<ComposeProject>> {
     let record = sqlx::query_as!(
         ProjectRecord,
-        "SELECT id, name, slug, owner_user_id, environment_id, env_layered, server_id, source, description, tags, template_id, status, created_at, updated_at FROM compose_projects WHERE id = $1",
+        "SELECT id, name, slug, owner_user_id, environment_id, env_layered, server_id, source, description, tags, template_id, memory_mb, cpu_millis, status, created_at, updated_at FROM compose_projects WHERE id = $1",
         id,
     )
     .fetch_optional(pool)
@@ -191,7 +201,7 @@ pub async fn find_by_id(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<Compos
 pub async fn list_all(pool: &PgPool) -> anyhow::Result<Vec<ComposeProject>> {
     let records = sqlx::query_as!(
         ProjectRecord,
-        "SELECT id, name, slug, owner_user_id, environment_id, env_layered, server_id, source, description, tags, template_id, status, created_at, updated_at FROM compose_projects ORDER BY created_at DESC",
+        "SELECT id, name, slug, owner_user_id, environment_id, env_layered, server_id, source, description, tags, template_id, memory_mb, cpu_millis, status, created_at, updated_at FROM compose_projects ORDER BY created_at DESC",
     )
     .fetch_all(pool)
     .await?;
@@ -199,6 +209,31 @@ pub async fn list_all(pool: &PgPool) -> anyhow::Result<Vec<ComposeProject>> {
         .into_iter()
         .map(ProjectRecord::into_project)
         .collect()
+}
+
+/// Sets (`Some`) or clears the service's vertical-scaling limits; they
+/// apply on its next deployment.
+pub async fn set_resource_limits(
+    pool: &PgPool,
+    id: Uuid,
+    limits: Option<ResourceLimits>,
+) -> anyhow::Result<()> {
+    let (memory_mb, cpu_millis) = match limits {
+        Some(l) => (
+            Some(i32::try_from(l.memory_mb)?),
+            Some(i32::try_from(l.cpu_millis)?),
+        ),
+        None => (None, None),
+    };
+    sqlx::query(
+        "UPDATE compose_projects SET memory_mb = $2, cpu_millis = $3, updated_at = now() WHERE id = $1",
+    )
+    .bind(id)
+    .bind(memory_mb)
+    .bind(cpu_millis)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 pub async fn set_status(pool: &PgPool, id: Uuid, status: DeploymentStatus) -> sqlx::Result<()> {

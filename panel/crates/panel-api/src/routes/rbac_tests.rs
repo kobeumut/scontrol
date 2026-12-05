@@ -15,6 +15,9 @@ use uuid::Uuid;
 #[path = "rbac_stage4_tests.rs"]
 mod stage4;
 
+#[path = "environments_tests.rs"]
+mod environments;
+
 enum Auth<'a> {
     Cookie(&'a str),
     Bearer(&'a str),

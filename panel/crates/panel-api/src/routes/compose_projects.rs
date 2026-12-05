@@ -93,16 +93,28 @@ pub fn router() -> Router<AppState> {
         .merge(super::terminal::router())
         .merge(super::previews::router())
         .merge(super::shared_network::router())
+        .merge(super::service_resources::router())
 }
 
-#[derive(Deserialize)]
-struct ListQuery {
+#[derive(Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub(crate) struct ListQuery {
     /// Only the services carrying this tag.
     #[serde(default)]
     tag: Option<String>,
 }
 
-async fn list(
+/// Services the caller can read (`services:read` on their environment).
+#[utoipa::path(
+    get,
+    operation_id = "listServices",
+    path = "/api/compose-projects",
+    tag = "compose-projects",
+    params(ListQuery),
+    responses((status = 200, description = "Services", body = Vec<crate::routes::openapi::ComposeProjectDoc>)),
+    security(("session" = []), ("api_key" = []))
+)]
+pub(crate) async fn list(
     Authenticated(principal): Authenticated,
     State(state): State<AppState>,
     Query(query): Query<ListQuery>,
@@ -141,7 +153,21 @@ async fn list(
     ))
 }
 
-async fn show(
+/// One service.
+#[utoipa::path(
+    get,
+    operation_id = "getService",
+    path = "/api/compose-projects/{id}",
+    tag = "compose-projects",
+    params(("id" = Uuid, Path, description = "Service")),
+    responses(
+        (status = 200, description = "Service", body = crate::routes::openapi::ComposeProjectDoc),
+        (status = 403, description = "Missing services:read"),
+        (status = 404, description = "No such service"),
+    ),
+    security(("session" = []), ("api_key" = []))
+)]
+pub(crate) async fn show(
     _: ServiceAccess<perm::ServicesRead>,
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
@@ -202,10 +228,11 @@ async fn update_details(
     Ok(Json(find_project(&state, id).await?))
 }
 
-#[derive(Deserialize)]
-struct CreateProjectBody {
+#[derive(Deserialize, utoipa::ToSchema)]
+pub(crate) struct CreateProjectBody {
     name: String,
     slug: String,
+    #[schema(value_type = crate::routes::openapi::ComposeSourceDoc)]
     source: ComposeSource,
     /// Environment (of a project) the service belongs to; the owner's
     /// default project's `production` environment when omitted.
@@ -221,12 +248,17 @@ struct CreateProjectBody {
     auto_place: bool,
     /// Write-only values of the service layer; stored sealed, never returned.
     #[serde(default)]
+    #[schema(value_type = Vec<Vec<String>>, example = json!([["KEY", "value"]]))]
     environment: Vec<(String, String)>,
-    /// Write-only HTTPS token for a private Git remote.
+    /// Write-only HTTPS token for a private Git remote
+    /// (`{username, token}`).
     #[serde(default)]
+    #[schema(value_type = Option<Object>)]
     git_credentials: Option<GitHttpCredentials>,
-    /// GitHub App installation that mints a token per deployment.
+    /// GitHub App installation that mints a token per deployment
+    /// (`{github_app_id, installation_id}`).
     #[serde(default)]
+    #[schema(value_type = Option<Object>)]
     github_app: Option<GitHubAppLinkBody>,
     #[serde(default)]
     pull_images: bool,
@@ -242,13 +274,32 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Serialize)]
-struct CreatedProject {
+#[derive(Serialize, utoipa::ToSchema)]
+pub(crate) struct CreatedProject {
+    #[schema(value_type = crate::routes::openapi::ComposeProjectDoc)]
     project: ComposeProject,
+    #[schema(value_type = Option<crate::routes::openapi::DeploymentInfoDoc>)]
     deployment: Option<DeploymentInfo>,
 }
 
-async fn create(
+/// Creates a service in an environment and, unless `deploy: false`,
+/// queues its first deployment. Needs `services:create` (plus
+/// `variables:update` with `environment`, `services:deploy` with `deploy`).
+#[utoipa::path(
+    post,
+    operation_id = "createService",
+    path = "/api/compose-projects",
+    tag = "compose-projects",
+    request_body = CreateProjectBody,
+    responses(
+        (status = 202, description = "Created; first deployment queued", body = CreatedProject),
+        (status = 400, description = "Invalid input"),
+        (status = 403, description = "A required permission is missing"),
+        (status = 409, description = "Slug taken, or no server can take the service"),
+    ),
+    security(("session" = []), ("api_key" = []))
+)]
+pub(crate) async fn create(
     Authenticated(user): Authenticated,
     State(state): State<AppState>,
     Json(body): Json<CreateProjectBody>,
@@ -438,16 +489,33 @@ pub(crate) async fn place(
         .ok_or_else(|| ApiError::Conflict("no server can take this service".into()))
 }
 
-#[derive(Deserialize, Default)]
-struct DeployProjectBody {
+#[derive(Deserialize, Default, utoipa::ToSchema)]
+pub(crate) struct DeployProjectBody {
     /// Replaces the environment before deploying; omit to keep it.
     #[serde(default)]
+    #[schema(value_type = Option<Vec<Vec<String>>>)]
     environment: Option<Vec<(String, String)>>,
     #[serde(default)]
     pull_images: bool,
 }
 
-async fn deploy(
+/// Queues a deployment of the service with its current source, variables,
+/// domains, and resource limits.
+#[utoipa::path(
+    post,
+    operation_id = "deployService",
+    path = "/api/compose-projects/{id}/deploy",
+    tag = "compose-projects",
+    params(("id" = Uuid, Path, description = "Service")),
+    request_body(content = Option<DeployProjectBody>, description = "Optional"),
+    responses(
+        (status = 202, description = "Queued", body = crate::routes::openapi::DeploymentInfoDoc),
+        (status = 403, description = "Missing services:deploy"),
+        (status = 404, description = "No such service"),
+    ),
+    security(("session" = []), ("api_key" = []))
+)]
+pub(crate) async fn deploy(
     ServiceAccess {
         principal: user,
         service,
@@ -632,7 +700,21 @@ async fn update_variables(
     ))
 }
 
-async fn stop(
+/// Stops the service's containers on its server.
+#[utoipa::path(
+    post,
+    operation_id = "stopService",
+    path = "/api/compose-projects/{id}/stop",
+    tag = "compose-projects",
+    params(("id" = Uuid, Path, description = "Service")),
+    responses(
+        (status = 200, description = "Stopped"),
+        (status = 403, description = "Missing services:deploy"),
+        (status = 409, description = "A deployment is running"),
+    ),
+    security(("session" = []), ("api_key" = []))
+)]
+pub(crate) async fn stop(
     _: ServiceAccess<perm::ServicesDeploy>,
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
@@ -655,7 +737,8 @@ async fn stop(
     Ok(Json(serde_json::json!({ "stopped": true })))
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 pub(crate) struct RemoveQuery {
     /// `?volumes=true` also deletes the named volumes Compose created for
     /// the service. Without it they stay on the host, and a later service
@@ -664,7 +747,22 @@ pub(crate) struct RemoveQuery {
     pub(crate) volumes: bool,
 }
 
-async fn remove(
+/// Removes the service from its server and the panel. Named volumes stay
+/// unless `?volumes=true`.
+#[utoipa::path(
+    delete,
+    operation_id = "deleteService",
+    path = "/api/compose-projects/{id}",
+    tag = "compose-projects",
+    params(("id" = Uuid, Path, description = "Service"), RemoveQuery),
+    responses(
+        (status = 200, description = "Removed"),
+        (status = 403, description = "Missing services:delete"),
+        (status = 409, description = "A deployment or preview teardown is running"),
+    ),
+    security(("session" = []), ("api_key" = []))
+)]
+pub(crate) async fn remove(
     ServiceAccess {
         principal: user, ..
     }: ServiceAccess<perm::ServicesDelete>,

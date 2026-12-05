@@ -26,14 +26,25 @@ pub fn router() -> Router<AppState> {
         .route("/:id", delete(revoke))
 }
 
-#[derive(Deserialize)]
-struct ListQuery {
+#[derive(Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub(crate) struct ListQuery {
     /// Every user's keys (needs `access:manage`).
     #[serde(default)]
     all: bool,
 }
 
-async fn list(
+/// Your API keys (every user's with `?all=true` and `access:manage`).
+#[utoipa::path(
+    get,
+    operation_id = "listApiKeys",
+    path = "/api/api-keys",
+    tag = "api-keys",
+    params(ListQuery),
+    responses((status = 200, description = "Keys, never their secrets", body = Vec<db::api_keys::ApiKey>)),
+    security(("session" = []))
+)]
+pub(crate) async fn list(
     SessionUser(principal): SessionUser,
     State(state): State<AppState>,
     Query(query): Query<ListQuery>,
@@ -47,23 +58,41 @@ async fn list(
     Ok(Json(db::api_keys::list(&state.db, owner).await?))
 }
 
-#[derive(Deserialize)]
-struct CreateBody {
+#[derive(Deserialize, utoipa::ToSchema)]
+pub(crate) struct CreateBody {
     name: String,
+    /// `{permission, scope}` pairs, e.g.
+    /// `{"permission": "services:deploy", "scope": {"kind": "project", "project_id": "…"}}`.
+    /// You must hold each at that scope; `access:manage` and `system:admin`
+    /// are refused.
+    #[schema(value_type = Vec<Object>)]
     grants: Vec<Grant>,
     /// Days until the key stops working; never when omitted.
     #[serde(default)]
     expires_in_days: Option<u32>,
 }
 
-#[derive(Serialize)]
-struct Created {
+#[derive(Serialize, utoipa::ToSchema)]
+pub(crate) struct Created {
     key: db::api_keys::ApiKey,
     /// The token, shown this once.
     token: String,
 }
 
-async fn create(
+/// Creates an API key. The token is in this answer only.
+#[utoipa::path(
+    post,
+    operation_id = "createApiKey",
+    path = "/api/api-keys",
+    tag = "api-keys",
+    request_body = CreateBody,
+    responses(
+        (status = 201, description = "Created", body = Created),
+        (status = 400, description = "Invalid name, grant, or expiry"),
+    ),
+    security(("session" = []))
+)]
+pub(crate) async fn create(
     SessionUser(principal): SessionUser,
     State(state): State<AppState>,
     Json(mut body): Json<CreateBody>,
@@ -126,7 +155,20 @@ async fn create(
 }
 
 /// Revokes a key at once. Your own keys, or anyone's with `access:manage`.
-async fn revoke(
+#[utoipa::path(
+    delete,
+    operation_id = "revokeApiKey",
+    path = "/api/api-keys/{id}",
+    tag = "api-keys",
+    params(("id" = Uuid, Path, description = "API key")),
+    responses(
+        (status = 204, description = "Revoked"),
+        (status = 403, description = "Not yours and no access:manage"),
+        (status = 404, description = "No such key"),
+    ),
+    security(("session" = []))
+)]
+pub(crate) async fn revoke(
     SessionUser(principal): SessionUser,
     State(state): State<AppState>,
     Path(id): Path<Uuid>,

@@ -44,6 +44,8 @@ pub enum AgentRequest {
     WriteDockerConfig(WriteDockerConfigParams),
     TestDockerRegistry(TestDockerRegistryParams),
     StopComposeProject(ComposeProjectActionParams),
+    /// `docker compose start` of a stopped service (environment start).
+    StartComposeProject(ComposeProjectActionParams),
     RestartComposeProject(ComposeProjectActionParams),
     SetDatabaseExposure(SetDatabaseExposureParams),
     RemoveComposeProject(RemoveComposeProjectParams),
@@ -223,6 +225,9 @@ pub async fn dispatch(adapter: &dyn AdapterPort, request: AgentRequest) -> Agent
         }
         AgentRequest::StopComposeProject(p) => {
             AgentResponse::from_core_result(adapter.stop_compose_project(p).await)
+        }
+        AgentRequest::StartComposeProject(p) => {
+            AgentResponse::from_core_result(adapter.start_compose_project(p).await)
         }
         AgentRequest::RestartComposeProject(p) => {
             AgentResponse::from_core_result(adapter.restart_compose_project(p).await)

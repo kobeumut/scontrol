@@ -711,6 +711,39 @@ pub async fn stop(cfg: &AgentConfig, params: ComposeProjectActionParams) -> Core
     Ok(())
 }
 
+/// `docker compose start` of the last deployed project model: starts the
+/// containers `stop` left behind (environment start). A service whose
+/// containers were removed needs a deployment instead; Compose then fails
+/// and the error is reported for that service.
+pub async fn start(cfg: &AgentConfig, params: ComposeProjectActionParams) -> CoreResult<()> {
+    if validate::is_valid_project_slug(&params.project_slug)
+        && static_release(cfg, &params.project_slug).is_some()
+    {
+        return Err(CoreError::Validation(
+            "a static site runs no containers to start".into(),
+        ));
+    }
+    let paths = existing_project_paths(cfg, &params.project_slug)?;
+    let mut args = compose_args(&params.project_slug, &paths);
+    args.extend(["start".into()]);
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (code, stdout, stderr) = run_allow_nonzero("docker", &refs).await?;
+    write_action_log(
+        &project_root(cfg, &params.project_slug),
+        &params.project_slug,
+        &paths,
+        &stdout,
+        &stderr,
+    )
+    .await?;
+    if code != 0 {
+        return Err(CoreError::External(format!(
+            "docker compose start failed (exit code {code})"
+        )));
+    }
+    Ok(())
+}
+
 /// `docker compose restart` of the last deployed project model.
 pub async fn restart(cfg: &AgentConfig, params: ComposeProjectActionParams) -> CoreResult<()> {
     if validate::is_valid_project_slug(&params.project_slug)

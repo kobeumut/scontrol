@@ -798,6 +798,9 @@ pub trait AdapterPort: Send + Sync {
     async fn test_docker_registry(&self, params: TestDockerRegistryParams) -> CoreResult<()>;
     async fn stop_compose_project(&self, params: ComposeProjectActionParams) -> CoreResult<()>;
     /// `docker compose restart` of the last deployed project model.
+    /// Starts the stopped containers of the last deployed model
+    /// (`docker compose start`); nothing is fetched, built, or pulled.
+    async fn start_compose_project(&self, params: ComposeProjectActionParams) -> CoreResult<()>;
     async fn restart_compose_project(&self, params: ComposeProjectActionParams) -> CoreResult<()>;
     async fn set_database_exposure(&self, params: SetDatabaseExposureParams) -> CoreResult<()>;
     async fn remove_compose_project(&self, params: RemoveComposeProjectParams) -> CoreResult<()>;
@@ -1131,6 +1134,13 @@ pub mod mock {
             _params: ComposeProjectActionParams,
         ) -> CoreResult<()> {
             self.record("stop_compose_project")
+        }
+
+        async fn start_compose_project(
+            &self,
+            _params: ComposeProjectActionParams,
+        ) -> CoreResult<()> {
+            self.record("start_compose_project")
         }
 
         async fn restart_compose_project(
