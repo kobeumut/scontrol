@@ -340,7 +340,7 @@ test('application from an image with limits, volumes and variables', async ({ pa
   await form(page).getByLabel('Variable value').fill('hello');
   await submit(page);
   await expectDeployed(page, slug);
-  await expect(page.getByText('Application')).toBeVisible();
+  await expect(page.locator('dl.facts').getByText('Application')).toBeVisible();
   await expect(page.getByText('port 80 · 128 MiB · 0.5 CPU · always')).toBeVisible();
 
   // Variable created with the service is listed by key, value is not shown.

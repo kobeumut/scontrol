@@ -95,7 +95,11 @@ Status: ✅ done · 🟡 partial · ⬜ planned · ✖ out of scope.
 | Preview deployments | PR webhook → `<slug>-pr-<n>` project on a wildcard subdomain, with limit and TTL cleanup, resource limits, and a PR comment through the GitHub/Gitea/GitLab API. Same-repository requests only | D5 | ✅ |
 | Multi-server | The same agent on remote hosts over mTLS, or an SSH-forwarded Unix socket with one persistent connection | D6 | ✅ (not yet run against real remote hosts) |
 | RBAC and API keys | A resource/action permission table checked in Axum extractors, with project and environment scoping. API keys hashed with Argon2. Nothing paywalled | D6 | ✅ |
-| Templates | A vetted catalogue (TOML + Compose) shipped with the panel, using the same validator as user Compose and variable generators in Rust | D5 | ✅ (WordPress, Ghost, Directus, Plausible, Uptime Kuma; Next.js not yet) |
+| Templates | A vetted catalogue (TOML + Compose) shipped with the panel, using the same validator as user Compose and variable generators in Rust. A service remembers its `template_id` | D5 | ✅ (WordPress, Ghost, Directus, Plausible, Uptime Kuma, n8n, Gitea, Memos, Adminer, Vaultwarden; Next.js not yet) |
+| CapRover app tokens (deploy tokens) | `scd_<prefix>_<secret>`, Argon2id hash, one service each; `POST /api/deploy-tokens/deploy` queues `trigger = 'token'`, optional `image` for image applications | CR1 | ✅ (GENE-265) |
+| CapRover app description and grouping | `description` and `tags` on every service, tag filter in the API and the list | CR1 | ✅ (GENE-265) |
+| CapRover one-click apps | Five more vetted templates, each run on real Docker (see Templates) | CR1 | ✅ (GENE-265) |
+| CapRover tarball/source upload, replicas | — | — | ✖ not in this round |
 | Redirects, basic auth, path prefix, custom certs | Typed vhost options: `return 301/302`, `auth_basic_user_file`, `location /prefix/`, certificate files stored 0600 | D5 | ✅ |
 | Web terminal | Agent-side PTY running `docker exec` argv only, behind admin RBAC and audit. No host root shell | D5 | ✅ |
 | Swarm cluster management | — | — | ✖ (multi-host by placement, not Swarm) |

@@ -289,6 +289,11 @@ const CATALOGUE: &[(&str, &str)] = &[
     entry!("directus"),
     entry!("plausible"),
     entry!("uptime-kuma"),
+    entry!("n8n"),
+    entry!("gitea"),
+    entry!("memos"),
+    entry!("adminer"),
+    entry!("vaultwarden"),
 ];
 
 /// The templates shipped with the panel. Every entry is validated by tests,
@@ -329,7 +334,7 @@ default = "localhost"
     #[test]
     fn shipped_catalogue_parses() {
         let all = catalogue();
-        assert!(all.len() >= 5);
+        assert!(all.len() >= 10);
         let ids: BTreeSet<_> = all.iter().map(|t| t.meta.id.clone()).collect();
         assert_eq!(ids.len(), all.len());
         for template in &all {

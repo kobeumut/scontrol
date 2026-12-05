@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, name, slug, owner_user_id, environment_id, env_layered, server_id, source, status, created_at, updated_at FROM compose_projects WHERE id = $1",
+  "query": "SELECT id, name, slug, owner_user_id, environment_id, env_layered, server_id, source, description, tags, template_id, status, created_at, updated_at FROM compose_projects ORDER BY created_at DESC",
   "describe": {
     "columns": [
       {
@@ -45,24 +45,37 @@
       },
       {
         "ordinal": 8,
-        "name": "status",
+        "name": "description",
         "type_info": "Text"
       },
       {
         "ordinal": 9,
+        "name": "tags",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 10,
+        "name": "template_id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 11,
+        "name": "status",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 12,
         "name": "created_at",
         "type_info": "Timestamptz"
       },
       {
-        "ordinal": 10,
+        "ordinal": 13,
         "name": "updated_at",
         "type_info": "Timestamptz"
       }
     ],
     "parameters": {
-      "Left": [
-        "Uuid"
-      ]
+      "Left": []
     },
     "nullable": [
       false,
@@ -75,8 +88,11 @@
       false,
       false,
       false,
+      true,
+      false,
+      false,
       false
     ]
   },
-  "hash": "1aa90c6e9234e72bfe7c17df013d0eb44b29d3a30b8eeec382293dc231af8033"
+  "hash": "5d88dc566dce6e8952ca4df4969b7e15a2933435ddb6c08a496b36ad2df21591"
 }

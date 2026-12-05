@@ -4,6 +4,7 @@ import {
   LOCAL_SERVER_ID, Project, Server, ServiceInfo, sourceDetail, timeAgo, useApi,
 } from './api';
 import { LayeredVariables } from './Variables';
+import { Tags } from './ui';
 
 const toSlug = (name: string) => name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48);
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
@@ -251,8 +252,11 @@ function ServiceRow({ service, server, onOpen }: { service: ComposeProject; serv
   const all = containers.data?.length ?? 0;
 
   return <tr className="clickable" onClick={onOpen}>
-    <td data-label="Service"><button className="link strong" onClick={onOpen}>{service.name}</button><div className="mono small muted">{service.slug}</div></td>
-    <td data-label="Type">{deployments.data?.some((d) => d.trigger === 'template') ? 'Template · ' : ''}{kindLabel(service.source)}<div className="small muted wrap-anywhere">{sourceDetail(service.source)}</div></td>
+    <td data-label="Service"><button className="link strong" onClick={onOpen}>{service.name}</button><div className="mono small muted">{service.slug}</div>
+      {service.description && <div className="small muted row-note wrap-anywhere">{service.description.length > 120 ? `${service.description.slice(0, 120)}…` : service.description}</div>}
+      <Tags tags={service.tags} /></td>
+    {/* Services installed before the template was recorded are recognised by their first deployment. */}
+    <td data-label="Type">{service.template_id ? `Template · ${service.template_id} · ` : deployments.data?.some((d) => d.trigger === 'template') ? 'Template · ' : ''}{kindLabel(service.source)}<div className="small muted wrap-anywhere">{sourceDetail(service.source)}</div></td>
     <td data-label="Last deployment">{neverDeployed
       ? <span className="badge stopped">not deployed</span>
       : <><span className={`badge ${service.status}`}>{service.status}</span>

@@ -30,6 +30,13 @@ pub struct NewToken {
 }
 
 pub fn generate() -> anyhow::Result<NewToken> {
+    generate_with(TOKEN_PREFIX)
+}
+
+/// A token shaped like an API key but with another leading tag; deploy
+/// tokens (`scd_`) use it so the two kinds can never be mistaken for each
+/// other: each parser accepts only its own tag.
+pub fn generate_with(token_prefix: &str) -> anyhow::Result<NewToken> {
     let mut prefix = [0u8; PREFIX_LEN / 2];
     rand::rngs::OsRng.fill_bytes(&mut prefix);
     let prefix = hex::encode(prefix);
@@ -38,7 +45,7 @@ pub fn generate() -> anyhow::Result<NewToken> {
     let secret = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret);
     let secret_hash = panel_core::security::hash_password(&secret).map_err(anyhow::Error::msg)?;
     Ok(NewToken {
-        token: format!("{TOKEN_PREFIX}{prefix}_{secret}"),
+        token: format!("{token_prefix}{prefix}_{secret}"),
         prefix,
         secret_hash,
     })
@@ -47,7 +54,12 @@ pub fn generate() -> anyhow::Result<NewToken> {
 /// Splits a presented token into `(prefix, secret)`; `None` if it is not
 /// shaped like one of ours.
 pub fn parse(token: &str) -> Option<(&str, &str)> {
-    let rest = token.strip_prefix(TOKEN_PREFIX)?;
+    parse_with(TOKEN_PREFIX, token)
+}
+
+/// [`parse`] for tokens that start with `token_prefix` instead of `sck_`.
+pub fn parse_with<'a>(token_prefix: &str, token: &'a str) -> Option<(&'a str, &'a str)> {
+    let rest = token.strip_prefix(token_prefix)?;
     let (prefix, secret) = rest.split_once('_')?;
     let prefix_ok = prefix.len() == PREFIX_LEN
         && prefix

@@ -102,6 +102,33 @@ impl DeployQueue {
             .await
     }
 
+    /// Queues a deployment a deploy token asked for. `image` replaces an
+    /// image application's image for this deployment only; the caller has
+    /// validated it with [`ComposeSource::with_image_override`], and the
+    /// worker checks it again before using it.
+    pub async fn enqueue_token(
+        &self,
+        db: &PgPool,
+        project_id: Uuid,
+        project_slug: &str,
+        deploy_token_id: Uuid,
+        image: Option<&str>,
+    ) -> ApiResult<DeploymentInfo> {
+        let id = Uuid::new_v4();
+        let log_path = format!("agent://compose/{project_slug}/logs/{id}.log");
+        let deployment = db::compose_projects::enqueue_token_deployment(
+            db,
+            id,
+            project_id,
+            &log_path,
+            deploy_token_id,
+            image,
+        )
+        .await?;
+        self.notify();
+        Ok(deployment)
+    }
+
     /// Queues a rollback to `target`, a succeeded deployment of `project`
     /// whose release the agent still keeps. Errors name the reason: unknown
     /// target (`NotFound`), a source kind that has no releases
@@ -300,10 +327,21 @@ async fn execute(
     github: &GitHubApps,
     job: &ClaimedDeployment,
 ) -> CoreResult<ComposeDeployOutcome> {
-    let project = db::compose_projects::find_by_id(db, job.project_id)
+    let mut project = db::compose_projects::find_by_id(db, job.project_id)
         .await
         .map_err(|e| CoreError::External(format!("loading project: {e}")))?
         .ok_or_else(|| CoreError::NotFound("project no longer exists".into()))?;
+    // A deploy token request for an image application can name the image to
+    // deploy this once; the stored service is left as it is.
+    if let Some(image) = db::compose_projects::deployment_image_override(db, job.id)
+        .await
+        .map_err(|e| CoreError::External(format!("loading the deployment image: {e}")))?
+    {
+        project.source = project
+            .source
+            .with_image_override(&image)
+            .map_err(CoreError::Validation)?;
+    }
     let rollback = match job.rollback_of {
         Some(target) => {
             if !supports_rollback(&project.source) {
@@ -1242,5 +1280,130 @@ mod tests {
             .await
             .unwrap());
         assert!(!compose_projects::domain_in_use(&pool, &a).await.unwrap());
+    }
+
+    /// A deploy-token deployment runs the image it was queued with (pulled),
+    /// without touching the stored service; the worker refuses an override
+    /// that would not pass validation even if one reached the row.
+    #[tokio::test]
+    async fn a_token_deployment_runs_its_image_and_leaves_the_service_alone() {
+        use panel_core::types::{ApplicationBuild, ApplicationSpec};
+        let _serial = QUEUE_TESTS.lock().await;
+        let pool = test_pool().await;
+        let owner = crate::test_support::user(&pool, true).await;
+        let spec: ApplicationSpec = serde_json::from_value(serde_json::json!({
+            "build": { "type": "image", "image": "ghcr.io/acme/shop:1.0" },
+        }))
+        .unwrap();
+        let project = compose_projects::create(
+            &pool,
+            Uuid::new_v4(),
+            "Shop",
+            &format!("p{}", &Uuid::new_v4().simple().to_string()[..12]),
+            owner.id,
+            None,
+            &ComposeSource::Application(Box::new(spec)),
+        )
+        .await
+        .unwrap();
+        let token = db::deploy_tokens::insert(
+            &pool,
+            Uuid::new_v4(),
+            project.id,
+            "ci",
+            &format!("{:012x}", Uuid::new_v4().as_u128() & 0xffff_ffff_ffff),
+            "hash",
+            owner.id,
+            None,
+        )
+        .await
+        .unwrap();
+        let queue = DeployQueue::new();
+        let adapter = MockAdapter::new();
+        let image_of = |source: &ComposeSource| match source {
+            ComposeSource::Application(spec) => match &spec.build {
+                ApplicationBuild::Image { image } => image.clone(),
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        };
+
+        let queued = queue
+            .enqueue_token(
+                &pool,
+                project.id,
+                &project.slug,
+                token.id,
+                Some("ghcr.io/acme/shop:2.0"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(queued.trigger, "token");
+        let job = claim_for(&pool, project.id).await.unwrap();
+        run_job(
+            &pool,
+            &adapter,
+            &test_secrets(),
+            &test_support::github_apps(),
+            job,
+        )
+        .await;
+        let sent = adapter.deploys.lock().unwrap().pop().unwrap();
+        assert_eq!(image_of(&sent.source), "ghcr.io/acme/shop:2.0");
+        assert!(sent.pull_images, "a token deployment pulls");
+        let stored = compose_projects::find_by_id(&pool, project.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(image_of(&stored.source), "ghcr.io/acme/shop:1.0");
+
+        // Without an image the next token deployment uses the stored one.
+        queue
+            .enqueue_token(&pool, project.id, &project.slug, token.id, None)
+            .await
+            .unwrap();
+        let job = claim_for(&pool, project.id).await.unwrap();
+        run_job(
+            &pool,
+            &adapter,
+            &test_secrets(),
+            &test_support::github_apps(),
+            job,
+        )
+        .await;
+        let sent = adapter.deploys.lock().unwrap().pop().unwrap();
+        assert_eq!(image_of(&sent.source), "ghcr.io/acme/shop:1.0");
+
+        // A row carrying an invalid override fails before the agent is asked.
+        let bad = queue
+            .enqueue_token(
+                &pool,
+                project.id,
+                &project.slug,
+                token.id,
+                Some("ghcr.io/acme/shop:3.0"),
+            )
+            .await
+            .unwrap();
+        sqlx::query("UPDATE compose_deployments SET image_override = '-v /:/host' WHERE id = $1")
+            .bind(bad.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let job = claim_for(&pool, project.id).await.unwrap();
+        run_job(
+            &pool,
+            &adapter,
+            &test_secrets(),
+            &test_support::github_apps(),
+            job,
+        )
+        .await;
+        assert!(adapter.deploys.lock().unwrap().is_empty());
+        let failed = compose_projects::find_deployment(&pool, project.id, bad.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(failed.status, DeploymentStatus::Failed);
     }
 }

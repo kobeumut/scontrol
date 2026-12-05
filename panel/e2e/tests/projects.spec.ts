@@ -7,6 +7,11 @@ const TEMPLATES = [
   { id: 'directus', name: 'Directus' },
   { id: 'plausible', name: 'Plausible Analytics' },
   { id: 'uptime-kuma', name: 'Uptime Kuma' },
+  { id: 'n8n', name: 'n8n' },
+  { id: 'gitea', name: 'Gitea' },
+  { id: 'memos', name: 'Memos' },
+  { id: 'adminer', name: 'Adminer' },
+  { id: 'vaultwarden', name: 'Vaultwarden' },
 ];
 
 const PROJECTS = 'Projects';

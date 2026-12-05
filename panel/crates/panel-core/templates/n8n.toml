@@ -1,0 +1,24 @@
+id = "n8n"
+name = "n8n"
+description = "Workflow automation with PostgreSQL. Credentials stored in n8n are encrypted with a generated key kept in the service variables, so keep a backup of them. The first visitor creates the owner account: bind the domain, then sign up right away."
+category = "automation"
+compose = "n8n.yml"
+suggested_domain = { service = "n8n", port = 5678 }
+
+[[variables]]
+name = "PUBLIC_URL"
+label = "Public URL, with a trailing slash (for example https://n8n.example.com/)"
+generator = "input"
+default = "http://localhost:5678/"
+
+[[variables]]
+name = "ENCRYPTION_KEY"
+label = "Credential encryption key"
+generator = "hex"
+length = 64
+
+[[variables]]
+name = "DB_PASSWORD"
+label = "Database password"
+generator = "password"
+length = 32

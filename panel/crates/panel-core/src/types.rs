@@ -250,6 +250,25 @@ pub enum ComposeSource {
 }
 
 impl ComposeSource {
+    /// This source with `image` in place of an image application's own
+    /// image, for a deployment that names one (`caprover deploy -i`). The
+    /// result goes through [`ApplicationSpec::validate`] like a stored one;
+    /// a source that is not an image application has nothing to replace.
+    pub fn with_image_override(&self, image: &str) -> Result<ComposeSource, String> {
+        let ComposeSource::Application(spec) = self else {
+            return Err("an image can only be given for an image application".into());
+        };
+        if !matches!(spec.build, ApplicationBuild::Image { .. }) {
+            return Err("an image can only be given for an image application".into());
+        }
+        let mut spec = spec.clone();
+        spec.build = ApplicationBuild::Image {
+            image: image.to_string(),
+        };
+        spec.validate()?;
+        Ok(ComposeSource::Application(spec))
+    }
+
     /// Repository URL and branch for sources that deploy from Git.
     pub fn git_checkout(&self) -> Option<(&str, &str)> {
         match self {
@@ -763,6 +782,16 @@ pub struct ComposeProject {
     #[serde(default)]
     pub server_id: Uuid,
     pub source: ComposeSource,
+    /// What the service is for, at most 500 characters (shown in lists).
+    #[serde(default)]
+    pub description: String,
+    /// Grouping labels (`[a-z0-9-]{1,32}`, at most 10) the service list
+    /// filters by.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// The catalogue template the service was installed from, if any.
+    #[serde(default)]
+    pub template_id: Option<String>,
     pub status: DeploymentStatus,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -1101,6 +1130,61 @@ pub mod validate {
         SERVICE_NAME_RE.is_match(name)
     }
 
+    /// Longest service description, in characters.
+    pub const MAX_SERVICE_DESCRIPTION: usize = 500;
+    /// Most tags one service can carry.
+    pub const MAX_SERVICE_TAGS: usize = 10;
+
+    /// A service tag (CapRover-style grouping label): `[a-z0-9-]{1,32}`.
+    pub fn is_valid_service_tag(tag: &str) -> bool {
+        (1..=32).contains(&tag.len())
+            && tag
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    }
+
+    /// Checks a tag list and returns it without repeats, in the order given:
+    /// every tag must be valid and at most [`MAX_SERVICE_TAGS`] remain. The
+    /// message is safe to show to the user.
+    pub fn normalize_service_tags(tags: &[String]) -> Result<Vec<String>, String> {
+        let mut seen: Vec<String> = Vec::with_capacity(tags.len());
+        for tag in tags {
+            let tag = tag.trim();
+            if !is_valid_service_tag(tag) {
+                return Err(
+                    "invalid tag; tags are 1–32 characters of lowercase letters, digits and `-`"
+                        .into(),
+                );
+            }
+            if !seen.iter().any(|t| t == tag) {
+                seen.push(tag.to_string());
+            }
+        }
+        if seen.len() > MAX_SERVICE_TAGS {
+            return Err(format!("at most {MAX_SERVICE_TAGS} tags per service"));
+        }
+        Ok(seen)
+    }
+
+    /// Trims a service description and checks it: at most
+    /// [`MAX_SERVICE_DESCRIPTION`] characters and no control characters
+    /// other than line breaks and tabs.
+    pub fn normalize_service_description(description: &str) -> Result<String, String> {
+        let description = description.trim();
+        if description.chars().count() > MAX_SERVICE_DESCRIPTION {
+            return Err(format!(
+                "description is at most {MAX_SERVICE_DESCRIPTION} characters"
+            ));
+        }
+        if description
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+        {
+            return Err("description contains control characters".into());
+        }
+        Ok(description.to_string())
+    }
+
     /// A Docker image reference: `[registry[:port]/]path[:tag][@sha256:digest]`
     /// with lowercase path components. No option-looking or whitespace input.
     pub fn is_valid_image_reference(image: &str) -> bool {
@@ -1393,6 +1477,35 @@ pub mod validate {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn service_tags_and_descriptions_are_validated() {
+            let tags = |list: &[&str]| list.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+            for ok in ["a", "prod", "team-1", "0", "-", &"x".repeat(32)] {
+                assert!(is_valid_service_tag(ok), "{ok:?}");
+            }
+            for bad in ["", "Prod", "a b", "a_b", "é", "a.b", &"x".repeat(33)] {
+                assert!(!is_valid_service_tag(bad), "{bad:?}");
+            }
+            // Repeats collapse; order is kept; whitespace around a tag is trimmed.
+            assert_eq!(
+                normalize_service_tags(&tags(&["b", " a ", "b"])).unwrap(),
+                ["b", "a"]
+            );
+            assert!(normalize_service_tags(&tags(&["ok", "Bad"])).is_err());
+            let eleven: Vec<String> = (0..11).map(|i| format!("t{i}")).collect();
+            assert!(normalize_service_tags(&eleven).is_err());
+            assert_eq!(normalize_service_tags(&eleven[..10]).unwrap().len(), 10);
+
+            assert_eq!(
+                normalize_service_description("  Billing API\nowned by team A \n").unwrap(),
+                "Billing API\nowned by team A"
+            );
+            assert!(normalize_service_description(&"é".repeat(500)).is_ok());
+            assert!(normalize_service_description(&"é".repeat(501)).is_err());
+            assert!(normalize_service_description("bell\u{7}").is_err());
+            assert!(normalize_service_description("a\u{1b}[31mred").is_err());
+        }
 
         #[test]
         fn backup_inputs_are_validated() {

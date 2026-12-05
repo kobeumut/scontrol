@@ -21,3 +21,9 @@ export function useAction() {
   };
   return { busy, error, run, fail: setError };
 }
+
+/** A service's tags as small labels; nothing when it has none. */
+export function Tags({ tags }: { tags: string[] }) {
+  if (tags.length === 0) return null;
+  return <div className="chips" aria-label="Tags">{tags.map((tag) => <span key={tag} className="chip mono">{tag}</span>)}</div>;
+}

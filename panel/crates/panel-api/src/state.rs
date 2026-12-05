@@ -24,6 +24,8 @@ pub struct AppState {
     pub agents: AgentPool,
     /// Recently verified API key secrets (see `auth::api_keys`).
     pub api_keys: VerifiedKeys,
+    /// The same for deploy tokens (see `auth::deploy_tokens`).
+    pub deploy_tokens: VerifiedKeys,
     pub cookie_cipher: CookieCipher,
     pub session_ttl_hours: i64,
     pub deploy_queue: DeployQueue,
@@ -49,6 +51,7 @@ impl AppState {
             agents: AgentPool::new(agent.clone(), SecretBox::derive(&config.secret_key)),
             agent,
             api_keys: VerifiedKeys::default(),
+            deploy_tokens: VerifiedKeys::default(),
             cookie_cipher: CookieCipher::new(&config.cookie_key),
             session_ttl_hours: config.session_ttl_hours,
             deploy_queue: DeployQueue::new(),
