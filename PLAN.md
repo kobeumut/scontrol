@@ -105,7 +105,10 @@ Status: ✅ done · 🟡 partial · ⬜ planned · ✖ out of scope.
 | Jelastic environment clone | Definitions and variables (re-sealed) into a new environment; no domains or data; databases get new credentials and port | JE2 | ✅ (GENE-266) |
 | Jelastic vertical scaling (cloudlets) | Memory in 128 MiB units and CPU per service, through the Compose override | JE2 | ✅ (GENE-266) |
 | Jelastic-style public API | Generated OpenAPI 3.1 at `/api/openapi.json`, API page | JE2 | ✅ (core endpoints; rest pending) |
-| Reseller, sub-users, pools, pricing | — | JE3 | ⏳ (GENE-267) |
+| Jelastic accounts and resellers | `admin → reseller → customer`; tenant isolation where grants are computed (REST and MCP); suspend, delete, credits | JE3 | ✅ (GENE-267) |
+| Jelastic regions / hardware node groups | Server pools, server capacity with overcommit, pools opened per reseller and per plan; placement by reserved capacity | JE3 | ✅ (GENE-267) |
+| Jelastic cloudlets and quotas | 1 unit = 128 MiB + CPU share; plans with unit, service and project quotas enforced in the database for every path | JE3 | ✅ (GENE-267) |
+| Jelastic billing | Wholesale (admin → reseller, per pool) and retail (reseller → customer, per plan) unit-hour prices, hourly metering, monthly statements, credit limit. No payment integration | JE3 | ✅ (GENE-267) |
 | Redirects, basic auth, path prefix, custom certs | Typed vhost options: `return 301/302`, `auth_basic_user_file`, `location /prefix/`, certificate files stored 0600 | D5 | ✅ |
 | Web terminal | Agent-side PTY running `docker exec` argv only, behind admin RBAC and audit. No host root shell | D5 | ✅ |
 | Swarm cluster management | — | — | ✖ (multi-host by placement, not Swarm) |

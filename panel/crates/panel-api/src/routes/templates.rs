@@ -109,6 +109,11 @@ struct InstallBody {
     /// Place the service in this pool (see `GET /api/pools/available`).
     #[serde(default)]
     pool_id: Option<Uuid>,
+    /// Place the service on this server (of a pool the account may use).
+    #[serde(default)]
+    server_id: Option<Uuid>,
+    #[serde(default)]
+    auto_place: bool,
     /// Memory to reserve in MiB, a multiple of 128 (one resource unit); it
     /// applies to each container of the template.
     #[serde(default)]
@@ -183,8 +188,9 @@ async fn install(
         &source,
         crate::services::allocation::Wish {
             pool_id: body.pool_id,
+            server_id: body.server_id,
+            auto_place: body.auto_place,
             memory_mb: body.memory_mb,
-            ..Default::default()
         },
     )
     .await?;

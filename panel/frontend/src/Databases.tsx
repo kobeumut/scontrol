@@ -2,7 +2,7 @@ import { FormEvent, useState } from 'react';
 import {
   api, DATABASE_ENGINE_LABELS, DatabaseEngine, DatabaseService, Deployment, formatTime, isActive, Project, useApi,
 } from './api';
-import { placement, ServerSelect } from './Servers';
+import { EMPTY_PLACEMENT, PlacementFields, placementFields } from './Placement';
 
 type EngineInfo = {
   engine: DatabaseEngine; versions: string[]; default_version: string; container_port: number; has_database_and_user: boolean;
@@ -72,7 +72,7 @@ function CreateForm({ engines, projects, initialEnvironmentId, onDone }: {
   const [database, setDatabase] = useState('app');
   const [username, setUsername] = useState('app');
   const [memory, setMemory] = useState('');
-  const [serverId, setServerId] = useState('');
+  const [place, setPlace] = useState(EMPTY_PLACEMENT);
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
 
@@ -87,9 +87,9 @@ function CreateForm({ engines, projects, initialEnvironmentId, onDone }: {
           version: version || info?.default_version,
           database_name: info?.has_database_and_user === false ? undefined : database,
           username: info?.has_database_and_user === false ? undefined : username,
-          memory_limit_mb: memory ? Number(memory) : undefined,
+          memory_limit_mb: memory && place.units === 0 ? Number(memory) : undefined,
           environment_id: environmentId || undefined,
-          ...placement(serverId),
+          ...placementFields(place),
         },
       });
       onDone(created.service.project.id);
@@ -109,19 +109,20 @@ function CreateForm({ engines, projects, initialEnvironmentId, onDone }: {
           {info?.versions.map((v) => <option key={v} value={v}>{v}</option>)}
         </select>
       </label>
-      <label>Memory limit (MiB) <span className="muted small">(optional)</span>
+      {/* An account with a plan chooses its memory in units below instead. */}
+      {place.units === 0 && <label>Memory limit (MiB) <span className="muted small">(optional)</span>
         <input type="number" min={64} value={memory} onChange={(e) => setMemory(e.target.value)} />
-      </label>
+      </label>}
       <label>Project / environment<select value={environmentId} onChange={(e) => setEnvironmentId(e.target.value)}>
         <option value="">Default / production</option>
         {(projects ?? []).flatMap((p) => p.environments.map((e) => <option key={e.id} value={e.id}>{p.name} / {e.name}</option>))}
       </select></label>
-      <ServerSelect value={serverId} onChange={setServerId} />
       {info?.has_database_and_user !== false && <>
         <label>Database name<input required className="mono" pattern="[A-Za-z][A-Za-z0-9_]{0,62}" value={database} onChange={(e) => setDatabase(e.target.value)} /></label>
         <label>Username<input required className="mono" pattern="[A-Za-z][A-Za-z0-9_]{0,62}" value={username} onChange={(e) => setUsername(e.target.value)} /></label>
       </>}
     </div>
+    <PlacementFields value={place} onChange={setPlace} memory="managed" />
     <p className="hint">The password{engine === 'mysql' || engine === 'mariadb' ? ' and the root password are' : ' is'} generated. The container port {info ? <span className="mono">{info.container_port}</span> : null} is published on <span className="mono">127.0.0.1</span> only.</p>
     {error && <p className="state error" role="alert">{error}</p>}
     <div className="toolbar">

@@ -20,15 +20,6 @@ pub struct Demand {
     pub cpu_millis: Option<u32>,
 }
 
-impl Demand {
-    pub fn docker(needs_docker: bool) -> Self {
-        Self {
-            needs_docker,
-            ..Self::default()
-        }
-    }
-}
-
 /// Why a server cannot take a service, or `None` when it can.
 pub fn ineligible_reason(server: &Server, demand: &Demand) -> Option<String> {
     if server.status != "online" {
@@ -170,7 +161,15 @@ pub(crate) mod tests {
         let servers = vec![offline, draining, full, no_docker.clone()];
         assert!(choose(&servers, &DOCKER).is_none());
         assert_eq!(
-            choose(&servers, &Demand::docker(false)).unwrap().name,
+            choose(
+                &servers,
+                &Demand {
+                    needs_docker: false,
+                    ..DOCKER
+                }
+            )
+            .unwrap()
+            .name,
             "no-docker"
         );
         assert!(ineligible_reason(&servers[2], &DOCKER)

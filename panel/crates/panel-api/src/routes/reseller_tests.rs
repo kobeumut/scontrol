@@ -1004,7 +1004,7 @@ async fn concurrent_requests_cannot_pass_the_unit_quota() {
         )
         .await;
     let mut tasks = Vec::new();
-    for service in services.iter().skip(2).copied() {
+    for &service in services.iter().skip(2) {
         let (router, cookie) = (stack.router.clone(), cookie.clone());
         tasks.push(tokio::spawn(async move {
             call(
@@ -1904,7 +1904,8 @@ async fn the_migration_keeps_existing_data() {
 
     // Admins are `admin`; everyone else is a customer of the oldest admin,
     // without a plan: unmanaged, so nothing they do is limited or billed.
-    let accounts: Vec<(String, String, Option<Uuid>, Option<Uuid>, bool)> = sqlx::query_as(
+    type AccountRow = (String, String, Option<Uuid>, Option<Uuid>, bool);
+    let accounts: Vec<AccountRow> = sqlx::query_as(
         "SELECT username, account_kind, parent_user_id, plan_id, suspended_at IS NULL
          FROM users ORDER BY username",
     )

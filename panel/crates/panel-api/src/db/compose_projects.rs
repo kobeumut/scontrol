@@ -148,6 +148,8 @@ impl Default for Allocation {
     }
 }
 
+/// A service on this host with no reservation (tests).
+#[cfg(test)]
 pub async fn create(
     pool: &PgPool,
     id: Uuid,

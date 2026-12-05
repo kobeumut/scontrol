@@ -287,14 +287,120 @@ export type Server = {
   draining: boolean; max_services: number | null;
   status: 'pending' | 'online' | 'offline'; docker: boolean; agent_version: string | null;
   last_seen_at: string | null; last_error: string | null; service_count: number; created_at: string;
+  /** Pool (region) the server is in, if any. */
+  pool_id: string | null;
+  /** What the server offers to reservations; null = not bounded. */
+  capacity_memory_mb: number | null; capacity_cpu_millis: number | null;
+  /** Share of the capacity that may be reserved (100–1000). */
+  overcommit_percent: number;
+  reserved_memory_mb: number; reserved_cpu_millis: number;
 };
+
+/** A server as a pool lists it: sizes in resource units (128 MiB). */
+export type PoolServer = {
+  id: string; pool_id: string | null; name: string; status: string; draining: boolean; docker: boolean;
+  capacity_units: number | null; reserved_units: number; free_units: number | null;
+};
+export type PoolReseller = { pool_id: string; reseller_id: string; username: string; unit_price_micros: number };
+export type Pool = { id: string; name: string; description: string; servers: PoolServer[]; resellers: PoolReseller[] };
+
+/** A pool the signed-in account can place services in, at the price it pays. */
+export type AvailablePool = { id: string; name: string; description: string; unit_price_micros: number; servers: PoolServer[] };
+export type AvailablePools = {
+  /** Under a plan or a reseller: services always reserve units, only in these pools. */
+  managed: boolean; default_units: number; cpu_millis_per_unit: number;
+  currency: string; minor_decimals: number; pools: AvailablePool[];
+};
+
+export type Plan = {
+  id: string; tenant_id: string | null; tenant_username: string | null; name: string;
+  max_units: number; max_services: number; max_projects: number;
+  /** Millionths of a currency unit per unit per hour. */
+  unit_price_micros: number;
+  /** Minor currency units per calendar month. */
+  monthly_fee_minor: number;
+  pool_ids: string[]; accounts: number;
+};
+
+export type AccountKind = 'admin' | 'reseller' | 'customer';
+export type ManagedAccount = {
+  id: string; username: string; email: string; account_kind: AccountKind;
+  parent_user_id: string | null; parent_username: string | null;
+  plan_id: string | null; plan_name: string | null; suspended: boolean;
+  credit_limit_minor: number | null; allocation_blocked: boolean;
+  projects: number; services: number; units: number; customers: number; created_at: string;
+};
+
+export type BillingSettings = {
+  currency: string; minor_decimals: number; cpu_millis_per_unit: number; default_units: number; metered_through: string;
+};
+export type Balance = { outstanding_minor: number; credits_minor: number; credit_limit_minor: number | null; blocked: boolean };
+export type BillingAccount = {
+  user_id: string; account_kind: AccountKind; managed: boolean; plan: Plan | null;
+  usage: { projects: number; services: number; units: number }; balance: Balance; settings: BillingSettings;
+};
+export type Statement = {
+  user_id: string; month: string; currency: string; minor_decimals: number;
+  lines: { service_id: string; service_slug: string; unit_seconds: number; amount_micros: number }[];
+  usage_micros: number; monthly_fee_minor: number; plan_name: string | null; total_minor: number; closed: boolean;
+};
+export type TenantSummary = {
+  tenant_id: string | null; month: string; currency: string; minor_decimals: number;
+  customers: { user_id: string; username: string | null; unit_seconds: number; usage_micros: number; monthly_fee_minor: number; total_minor: number }[];
+  revenue_minor: number;
+  pools: { pool_id: string | null; pool_name: string | null; unit_seconds: number; cost_micros: number }[];
+  cost_minor: number; margin_minor: number;
+};
+export type ResellerCost = { reseller_id: string; username: string | null; unit_seconds: number; cost_minor: number };
+export type Credit = { id: string; user_id: string; amount_minor: number; note: string; created_at: string };
+
+/** Hours used to show a monthly estimate next to an hourly price. */
+export const HOURS_PER_MONTH = 730;
+const MICROS = 1_000_000;
+
+/** An amount in minor units (cents) as text: `12.34 USD`. */
+export function formatMinor(minor: number, currency: string, decimals: number): string {
+  return `${(minor / 10 ** decimals).toLocaleString(undefined, { minimumFractionDigits: decimals, maximumFractionDigits: decimals })} ${currency}`;
+}
+
+/** An amount in micros, with enough decimals to show a small hourly price. */
+export function formatMicros(micros: number, currency: string): string {
+  return `${(micros / MICROS).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 6 })} ${currency}`;
+}
+
+/** Units × seconds as unit-hours. */
+export const formatUnitHours = (unitSeconds: number) =>
+  `${(unitSeconds / 3600).toLocaleString(undefined, { maximumFractionDigits: 2 })} unit-h`;
+
+/**
+ * A typed decimal amount as a whole number of 10^-decimals, without going
+ * through a float: `parseDecimal('0.0025', 6)` is 2500. Null when it is not
+ * a non-negative number with at most `decimals` decimals.
+ */
+export function parseDecimal(text: string, decimals: number): number | null {
+  const match = /^(\d{1,12})(?:[.,](\d*))?$/.exec(text.trim());
+  if (!match) return null;
+  const fraction = match[2] ?? '';
+  if (fraction.length > decimals) return null;
+  const value = Number(match[1]) * 10 ** decimals + Number(fraction.padEnd(decimals, '0') || '0');
+  return Number.isSafeInteger(value) ? value : null;
+}
+
+/** The inverse of {@link parseDecimal}, for an input's initial value. */
+export function decimalText(value: number, decimals: number): string {
+  const digits = String(Math.abs(value)).padStart(decimals + 1, '0');
+  const whole = digits.slice(0, digits.length - decimals);
+  const fraction = decimals ? digits.slice(-decimals).replace(/0+$/, '') : '';
+  return `${value < 0 ? '-' : ''}${whole}${fraction ? `.${fraction}` : ''}`;
+}
 
 export type Permission =
   | 'projects:read' | 'projects:create' | 'projects:update' | 'projects:delete'
   | 'services:read' | 'services:create' | 'services:update' | 'services:delete' | 'services:deploy'
   | 'services:terminal' | 'templates:install'
   | 'variables:read' | 'variables:update' | 'servers:read' | 'servers:manage'
-  | 'access:manage' | 'system:admin';
+  | 'access:manage' | 'system:admin'
+  | 'customers:manage' | 'plans:manage' | 'billing:read' | 'pools:manage';
 
 export type PermissionInfo = { key: Permission; description: string; scopable: boolean; api_keys: boolean };
 
@@ -311,7 +417,12 @@ export type RoleBinding = {
   environment_id: string | null; environment_name: string | null; created_at: string;
 };
 /** The caller's grants; the server still checks every request. */
-export type AccessMe = { user_id: string; username: string; superuser: boolean; api_key: boolean; grants: Grant[] };
+export type AccessMe = {
+  user_id: string; username: string; superuser: boolean; api_key: boolean; grants: Grant[];
+  account_kind: AccountKind;
+  /** Under the reseller model (a reseller, its customer, or a plan holder). */
+  managed: boolean;
+};
 
 export type ApiKey = {
   id: string; user_id: string; username: string; name: string; prefix: string; grants: Grant[];

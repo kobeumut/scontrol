@@ -53,7 +53,10 @@ pub async fn paying_account(
 }
 
 fn checked_memory(memory_mb: u32) -> ApiResult<u32> {
-    if memory_mb == 0 || memory_mb % RESOURCE_UNIT_MB != 0 || memory_mb > MAX_SERVICE_MEMORY_MB {
+    if memory_mb == 0
+        || !memory_mb.is_multiple_of(RESOURCE_UNIT_MB)
+        || memory_mb > MAX_SERVICE_MEMORY_MB
+    {
         return Err(ApiError::BadRequest(format!(
             "memory must be a multiple of {RESOURCE_UNIT_MB} MiB, at most {MAX_SERVICE_MEMORY_MB} MiB"
         )));
