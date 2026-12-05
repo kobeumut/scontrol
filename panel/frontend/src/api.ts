@@ -145,7 +145,7 @@ export type EnvironmentSummary = {
     memory_mb: number | null; cpu_millis: number | null; limit_source: 'panel' | 'spec' | 'none';
   }[];
   totals: {
-    services: number; running: number; stopped: number; failed: number; deploying: number; domains: number;
+    services: number; running: number; stopped: number; failed: number; deploying: number; not_deployed: number; domains: number;
     memory_mb: number; memory_units: number; cpu_millis: number; unlimited: number;
   };
 };
@@ -154,6 +154,7 @@ export type CloneResult = {
   environment: Omit<Environment, 'service_count'>;
   services: { source_id: string; id: string; name: string; slug: string; needs_git_credentials: boolean }[];
   deployments: Deployment[];
+  deploy_failures: { service_id: string; message: string }[];
 };
 
 /** A CI token that can only queue a deployment of one service; the secret itself is shown once, at creation. */

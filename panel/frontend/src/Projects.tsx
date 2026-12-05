@@ -99,6 +99,8 @@ function ProjectDetail({ project, onBack, onChanged, ...navigation }: { project:
   const [busy, setBusy] = useState(false);
   const [projectSaves, setProjectSaves] = useState(0);
   const [renaming, setRenaming] = useState<string>();
+  // Kept here: the environment view below is replaced when the clone opens.
+  const [cloned, setCloned] = useState<CloneResult>();
   const environment = project.environments.find((e) => e.id === envId) ?? project.environments[0];
   const base = `/projects/${project.id}`;
   const services = useApi<ComposeProject[]>('/compose-projects', 5000);
@@ -168,8 +170,10 @@ function ProjectDetail({ project, onBack, onChanged, ...navigation }: { project:
       </form>
     </div>
 
+    {cloned && <CloneNotice result={cloned} onDismiss={() => setCloned(undefined)} />}
+
     {environment && <EnvironmentContents key={environment.id} projectId={project.id} environment={environment}
-      onCloned={(id) => { onChanged(); setEnvId(id); }}
+      onCloned={(result) => { setCloned(result); onChanged(); setEnvId(result.environment.id); }}
       services={services.data?.filter((s) => s.environment_id === environment.id)} loading={services.loading} error={services.error}
       databases={databases.data} servers={servers.data} {...navigation} />}
 
@@ -193,7 +197,7 @@ function ProjectDetail({ project, onBack, onChanged, ...navigation }: { project:
 
 /** Everything that runs in one environment: services, then databases, each one click from its detail. */
 function EnvironmentContents({ projectId, environment, onCloned, services, loading, error, databases, servers, onOpenService, onOpenDatabase, onAdd }: {
-  projectId: string; environment: Environment; onCloned: (environmentId: string) => void;
+  projectId: string; environment: Environment; onCloned: (result: CloneResult) => void;
   services?: ComposeProject[]; loading: boolean; error?: string;
   databases?: DatabaseService[]; servers?: Server[];
 } & Navigation) {
@@ -220,7 +224,9 @@ function EnvironmentContents({ projectId, environment, onCloned, services, loadi
       {plural(totals.services, 'service')} · {totals.running} running · {totals.stopped} stopped
       {totals.failed > 0 && <> · <span className="badge failed">{totals.failed} failed</span></>}
       {totals.deploying > 0 && <> · <span className="badge running">{totals.deploying} deploying</span></>}
-      {' · '}reserved {formatMemory(totals.memory_mb)} ({plural(totals.memory_units, 'unit')} of 128 MiB){totals.cpu_millis > 0 && <>, {formatCpu(totals.cpu_millis)}</>}
+      {totals.not_deployed > 0 && <> · {totals.not_deployed} not deployed</>}
+      {' · '}per-container limits add up to {formatMemory(totals.memory_mb)} ({plural(totals.memory_units, 'unit')} of 128 MiB){totals.cpu_millis > 0 && <>, {formatCpu(totals.cpu_millis)}</>}
+      {' '}(one container each; a service with more containers can use its limit in every one)
       {totals.unlimited > 0 && <> · {totals.unlimited} without a memory limit</>}
     </p>}
     {!services && loading && <p className="state">Loading…</p>}
@@ -255,8 +261,20 @@ function EnvironmentContents({ projectId, environment, onCloned, services, loadi
 }
 
 /** Start, stop, or restart everything in the environment, or copy it into a new one. */
+/** What a clone created and what still needs a hand: shown until dismissed. */
+function CloneNotice({ result, onDismiss }: { result: CloneResult; onDismiss: () => void }) {
+  const needCredentials = result.services.filter((s) => s.needs_git_credentials);
+  return <div className="card" role="status" aria-label="Clone result">
+    <p>Created {result.environment.name} with {plural(result.services.length, 'service')}
+      {result.deployments.length > 0 && <>, {plural(result.deployments.length, 'deployment')} queued</>}
+      {result.deploy_failures.length > 0 && <>; {plural(result.deploy_failures.length, 'deployment')} could not be queued, deploy them from their pages</>}.</p>
+    {needCredentials.length > 0 && <p className="state error">Deploy keys and Git tokens are not copied. Set them again before deploying: {needCredentials.map((s) => s.slug).join(', ')}.</p>}
+    <button type="button" className="link" onClick={onDismiss}>Dismiss</button>
+  </div>;
+}
+
 function EnvironmentActions({ projectId, environment, onDone, onCloned }: {
-  projectId: string; environment: Environment; onDone: () => void; onCloned: (environmentId: string) => void;
+  projectId: string; environment: Environment; onDone: () => void; onCloned: (result: CloneResult) => void;
 }) {
   const base = `/projects/${projectId}/environments/${environment.id}`;
   const [busy, setBusy] = useState<string>();
@@ -265,7 +283,6 @@ function EnvironmentActions({ projectId, environment, onDone, onCloned }: {
   const [cloning, setCloning] = useState(false);
   const [cloneName, setCloneName] = useState(`${environment.name} copy`);
   const [cloneDeploy, setCloneDeploy] = useState(false);
-  const [cloned, setCloned] = useState<CloneResult>();
 
   const act = async (action: LifecycleAction) => {
     if (action === 'stop' && !window.confirm(`Stop every service in ${environment.name}? Containers and data are kept.`)) return;
@@ -276,11 +293,11 @@ function EnvironmentActions({ projectId, environment, onDone, onCloned }: {
   };
   const clone = async (event: FormEvent) => {
     event.preventDefault();
-    setBusy('clone'); setError(undefined); setCloned(undefined);
+    setBusy('clone'); setError(undefined);
     try {
       const result = await api<CloneResult>(`${base}/clone`, { method: 'POST', body: { name: cloneName.trim(), deploy: cloneDeploy } });
-      setCloned(result); setCloning(false);
-      onCloned(result.environment.id);
+      setCloning(false);
+      onCloned(result);
     } catch (e) { setError((e as Error).message); }
     finally { setBusy(undefined); }
   };
@@ -300,9 +317,6 @@ function EnvironmentActions({ projectId, environment, onDone, onCloned }: {
       <button className="action" disabled={!!busy || !cloneName.trim()}>{busy === 'clone' ? 'Cloning…' : 'Clone'}</button>
     </form>}
     {error && <p className="state error" role="alert">{error}</p>}
-    {cloned && <p className="state" role="status">Created {cloned.environment.name} with {plural(cloned.services.length, 'service')}
-      {cloned.deployments.length > 0 && <>, {plural(cloned.deployments.length, 'deployment')} queued</>}.
-      {cloned.services.some((s) => s.needs_git_credentials) && <> Set the Git deploy key or token again on: {cloned.services.filter((s) => s.needs_git_credentials).map((s) => s.slug).join(', ')}.</>}</p>}
     {report && <div role="status" aria-label="Environment action result">
       <p className="state">{verb[report.action]} {report.succeeded} · skipped {report.skipped} · failed {report.failed}</p>
       {report.services.some((r) => r.outcome !== 'succeeded') && <ul className="small">
@@ -345,7 +359,7 @@ function ServiceRow({ service, summary, server, onOpen }: { service: ComposeProj
       : <><span className={`badge ${up === all ? 'succeeded' : 'failed'}`}>{up}/{all} running</span>
         <div className="small muted wrap-anywhere">{[...new Set(containers.data.map((c) => c.name))].join(', ')}</div></>}</td>
     <td data-label="Resources" className="small">{isStatic ? <span className="muted">—</span>
-      : summary?.memory_mb ? <>{formatMemory(summary.memory_mb)}{summary.cpu_millis ? <> · {formatCpu(summary.cpu_millis)}</> : null}
+      : summary?.memory_mb ? <>{formatMemory(summary.memory_mb)} per container{summary.cpu_millis ? <> · {formatCpu(summary.cpu_millis)}</> : null}
         {summary.limit_source === 'spec' && <div className="muted">from its spec</div>}</>
       : <span className="muted">{summary ? 'no limit' : '…'}</span>}</td>
     <td data-label="Domains">{!summary ? <span className="small muted">…</span>

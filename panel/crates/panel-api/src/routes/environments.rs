@@ -201,6 +201,15 @@ pub(crate) struct CloneResponse {
     services: Vec<ClonedService>,
     #[schema(value_type = Vec<crate::routes::openapi::DeploymentInfoDoc>)]
     deployments: Vec<DeploymentInfo>,
+    /// Copies whose deployment could not be queued (`deploy: true`); the
+    /// environment and the copies exist regardless, deploy them again.
+    deploy_failures: Vec<DeployFailure>,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+pub(crate) struct DeployFailure {
+    service_id: Uuid,
+    message: String,
 }
 
 /// Copies the environment: its variables and its services' definitions and
@@ -275,15 +284,24 @@ pub(crate) async fn clone(
         },
     )
     .await?;
+    // The environment exists from here on: a failed enqueue is reported
+    // with the result, never as an error that would invite a retry (which
+    // would meet the taken slug).
     let mut deployments = Vec::new();
+    let mut deploy_failures = Vec::new();
     if body.deploy {
         for service in &outcome.services {
-            deployments.push(
-                state
-                    .deploy_queue
-                    .enqueue(&state.db, service.id, &service.slug, false, "manual")
-                    .await?,
-            );
+            match state
+                .deploy_queue
+                .enqueue(&state.db, service.id, &service.slug, false, "manual")
+                .await
+            {
+                Ok(deployment) => deployments.push(deployment),
+                Err(error) => deploy_failures.push(DeployFailure {
+                    service_id: service.id,
+                    message: environments::public_message(&error),
+                }),
+            }
         }
     }
     db::audit::record(
@@ -301,6 +319,7 @@ pub(crate) async fn clone(
                 "id": s.id,
             })).collect::<Vec<_>>(),
             "deploy": body.deploy,
+            "deploy_failures": deploy_failures.len(),
         }),
     )
     .await
@@ -311,6 +330,7 @@ pub(crate) async fn clone(
             environment: outcome.environment,
             services: outcome.services,
             deployments,
+            deploy_failures,
         }),
     ))
 }

@@ -219,7 +219,7 @@ async fn environment_endpoints_enforce_permissions_for_users_and_keys() {
 
     // Read-only: the summary, not the lifecycle.
     let reader = scoped(&w, &[P::ProjectsRead, P::ServicesRead]).await;
-    let (status, _) = call(
+    let (status, summary) = call(
         &w.router,
         Auth::Cookie(&reader),
         Method::GET,
@@ -228,6 +228,9 @@ async fn environment_endpoints_enforce_permissions_for_users_and_keys() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    // Created without a deployment: `queued` with no job is not deploying.
+    assert_eq!(summary["totals"]["deploying"], 0, "{summary}");
+    assert_eq!(summary["totals"]["not_deployed"], 1, "{summary}");
     for action in ["start", "stop", "restart"] {
         let (status, _) = call(
             &w.router,
@@ -688,6 +691,12 @@ async fn cloning_copies_sealed_variables_and_never_returns_them() {
     )
     .await;
     bodies.push(summary.to_string());
+    assert_eq!(
+        summary["totals"]["deploying"], 2,
+        "both copies have a queued job: {summary}"
+    );
+    assert_eq!(summary["totals"]["not_deployed"], 0);
+    assert_eq!(cloned["deploy_failures"], json!([]));
     let audit: Vec<String> = sqlx::query_scalar("SELECT metadata::text FROM audit_log WHERE action = 'clone_environment' AND metadata->>'new_environment_id' = $1")
         .bind(new_env.to_string())
         .fetch_all(&w.state.db)

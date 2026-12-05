@@ -29,11 +29,12 @@ pub fn router() -> Router<AppState> {
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ResourcesBody {
-    /// Memory limit in MiB, a multiple of 128 (128..=65536). Omit together
-    /// with `cpu_millis` to remove the limits.
+    /// Memory limit in MiB **per container** of the service (no swap), a
+    /// multiple of 128 (128..=65536). Omit together with `cpu_millis` to
+    /// remove the limits.
     #[serde(default)]
     memory_mb: Option<u32>,
-    /// CPU limit in thousandths of a CPU (100..=64000).
+    /// CPU limit per container, in thousandths of a CPU (100..=64000).
     #[serde(default)]
     cpu_millis: Option<u32>,
     /// Queue a deployment so the limits apply now (also needs
@@ -68,7 +69,8 @@ fn requested_limits(body: &ResourcesBody) -> ApiResult<Option<ResourceLimits>> {
     }
 }
 
-/// Sets or removes the memory and CPU limits of a service's containers.
+/// Sets or removes the memory (no swap) and CPU limit that applies to each
+/// container of the service; no PID cap is set.
 #[utoipa::path(
     put,
     operation_id = "setServiceResources",
@@ -151,6 +153,24 @@ mod tests {
             cpu_millis,
             redeploy: false,
         }
+    }
+
+    /// The unit lives in `panel_core::resources`; the migration's CHECK and
+    /// the frontend repeat it. Fails when one of them drifts.
+    #[test]
+    fn the_unit_is_the_same_in_the_schema_and_the_frontend() {
+        use panel_core::resources::{MAX_SERVICE_MEMORY_MB, RESOURCE_UNIT_MB};
+        let migration = include_str!("../../migrations/0025_service_resources.sql");
+        assert!(migration.contains(&format!(
+            "memory_mb BETWEEN {RESOURCE_UNIT_MB} AND {MAX_SERVICE_MEMORY_MB} AND memory_mb % {RESOURCE_UNIT_MB} = 0"
+        )));
+        let frontend = include_str!("../../../../frontend/src/api.ts");
+        assert!(frontend.contains(&format!(
+            "export const RESOURCE_UNIT_MB = {RESOURCE_UNIT_MB};"
+        )));
+        assert!(frontend.contains(&format!(
+            "export const MAX_SERVICE_MEMORY_MB = {MAX_SERVICE_MEMORY_MB};"
+        )));
     }
 
     #[test]

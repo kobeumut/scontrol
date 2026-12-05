@@ -3,8 +3,10 @@
 //! A service's memory is chosen in whole resource units of
 //! [`RESOURCE_UNIT_MB`] (128 MiB), the same unit the reseller and pricing
 //! model counts in. The limits travel to the agent as
-//! [`ResourceLimits`] and are applied to every container of the service
-//! through the generated Compose override, exactly like preview limits.
+//! [`ResourceLimits`] and are applied to **every container** of the service
+//! through the generated Compose override (memory with no swap, and CPU),
+//! like preview limits; a service with two containers and a 512 MiB limit
+//! may use 512 MiB in each. Unlike previews, no PID cap is set.
 
 use crate::previews::ResourceLimits;
 

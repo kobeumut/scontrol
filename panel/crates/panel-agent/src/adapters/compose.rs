@@ -1597,11 +1597,18 @@ fn render_override(
             service.insert("mem_limit".into(), Yaml::String(limits.memory()));
             service.insert("memswap_limit".into(), Yaml::String(limits.memory()));
             service.insert("cpus".into(), Yaml::String(limits.cpus()));
-            service.insert("pids_limit".into(), Yaml::Number(PREVIEW_PIDS_LIMIT.into()));
+            // The PID cap is for previews (untrusted pull requests); a
+            // service's own limits stop at memory and CPU, so thread-heavy
+            // workloads (JVM, Elasticsearch) are not cut off.
+            if ephemeral {
+                service.insert("pids_limit".into(), Yaml::Number(PREVIEW_PIDS_LIMIT.into()));
+            }
             let mut resource = serde_yaml::Mapping::new();
             resource.insert("memory".into(), Yaml::String(limits.memory()));
             resource.insert("cpus".into(), Yaml::String(limits.cpus()));
-            resource.insert("pids".into(), Yaml::Number(PREVIEW_PIDS_LIMIT.into()));
+            if ephemeral {
+                resource.insert("pids".into(), Yaml::Number(PREVIEW_PIDS_LIMIT.into()));
+            }
             let mut resources = serde_yaml::Mapping::new();
             resources.insert("limits".into(), Yaml::Mapping(resource));
             let mut deploy = serde_yaml::Mapping::new();
@@ -4696,6 +4703,31 @@ mod tests {
             yaml["services"]["api"]["ports"][0].as_str(),
             Some("127.0.0.1:40003:3000")
         );
+    }
+
+    #[test]
+    fn service_limits_cap_memory_and_cpu_of_every_container_but_not_pids() {
+        let limits = ResourceLimits {
+            memory_mb: 384,
+            cpu_millis: 750,
+        };
+        let rendered = render_override(
+            &[],
+            &["web".into(), "db".into()],
+            Some(&limits),
+            false,
+            None,
+        )
+        .unwrap();
+        let yaml: Yaml = serde_yaml::from_str(&rendered).unwrap();
+        for service in ["web", "db"] {
+            let svc = &yaml["services"][service];
+            assert_eq!(svc["mem_limit"].as_str(), Some("384m"));
+            assert_eq!(svc["memswap_limit"].as_str(), Some("384m"), "no swap");
+            assert_eq!(svc["cpus"].as_str(), Some("0.75"));
+            assert!(svc["pids_limit"].is_null(), "{rendered}");
+            assert!(svc["deploy"]["resources"]["limits"]["pids"].is_null());
+        }
     }
 
     #[test]

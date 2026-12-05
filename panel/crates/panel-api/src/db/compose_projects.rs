@@ -211,6 +211,30 @@ pub async fn list_all(pool: &PgPool) -> anyhow::Result<Vec<ComposeProject>> {
         .collect()
 }
 
+/// The services of one environment, by name: previews and services being
+/// deleted left out (previews follow their parent's pull request, not the
+/// environment).
+pub async fn list_in_environment(
+    pool: &PgPool,
+    environment_id: Uuid,
+) -> anyhow::Result<Vec<ComposeProject>> {
+    let records: Vec<ProjectRecord> = sqlx::query_as(
+        "SELECT id, name, slug, owner_user_id, environment_id, env_layered, server_id, source,
+                description, tags, template_id, memory_mb, cpu_millis, status, created_at, updated_at
+         FROM compose_projects c
+         WHERE environment_id = $1 AND NOT deleting
+           AND NOT EXISTS (SELECT 1 FROM preview_deployments p WHERE p.preview_project_id = c.id)
+         ORDER BY name, slug",
+    )
+    .bind(environment_id)
+    .fetch_all(pool)
+    .await?;
+    records
+        .into_iter()
+        .map(ProjectRecord::into_project)
+        .collect()
+}
+
 /// Sets (`Some`) or clears the service's vertical-scaling limits; they
 /// apply on its next deployment.
 pub async fn set_resource_limits(

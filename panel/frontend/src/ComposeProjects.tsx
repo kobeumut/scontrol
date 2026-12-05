@@ -570,19 +570,19 @@ function Resources({ project, onSaved }: { project: ComposeProject; onSaved: (de
   return <>
     <h3>Resources</h3>
     <p className="hint">{limits
-      ? <>Every container is limited to <strong>{formatMemory(limits.memory_mb)}</strong> ({limits.memory_mb / RESOURCE_UNIT_MB} × {RESOURCE_UNIT_MB} MiB) and <strong>{formatCpu(limits.cpu_millis)}</strong>.</>
+      ? <>Every container is limited to <strong>{formatMemory(limits.memory_mb)}</strong> ({limits.memory_mb / RESOURCE_UNIT_MB} × {RESOURCE_UNIT_MB} MiB, no swap) and <strong>{formatCpu(limits.cpu_millis)}</strong>.</>
       : specLimits?.memory || specLimits?.cpu
         ? <>No panel limit; the {project.source.kind} settings limit it to {specLimits.memory ? formatMemory(specLimits.memory) : 'unlimited memory'}{specLimits.cpu ? `, ${formatCpu(specLimits.cpu)}` : ''}.</>
         : 'No limit: the containers may use what the server has.'}
-      {' '}Changes apply on the next deployment.</p>
+      {' '}The limits apply to each container of the service separately (a Compose file with an app and a database gets them twice), with no swap; changes apply on the next deployment.</p>
     <form className="card" onSubmit={save} aria-label="Resource limits">
       <div className="grid2">
-        <label>Memory ({formatMemory(memory)})
+        <label>Memory per container ({formatMemory(memory)})
           <input type="number" aria-label="Memory units" min={1} max={MAX_SERVICE_MEMORY_MB / RESOURCE_UNIT_MB} step={1} required value={units}
             onChange={(e) => setUnits(Math.max(1, Math.floor(Number(e.target.value) || 1)))} />
           <span className="small muted">units of {RESOURCE_UNIT_MB} MiB</span>
         </label>
-        <label>CPU (thousandths of a core)
+        <label>CPU per container (thousandths of a core)
           <input type="number" aria-label="CPU millicores" min={100} max={64000} step={50} required value={cpu}
             onChange={(e) => setCpu(Number(e.target.value))} />
           <span className="small muted">{formatCpu(cpu)}</span>

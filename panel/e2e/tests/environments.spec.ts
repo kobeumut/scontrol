@@ -71,6 +71,18 @@ test('clones an environment without its domains or values', async ({ page }) => 
   await signIn(page);
   const { slug, projectId, service } = await projectWithService(page, 'clone');
   await page.request.put(`/api/compose-projects/${service.id}/variables`, { data: { variables: [{ key: 'API_TOKEN', value: 'clone-secret-value' }] } });
+  // A private-repository service with a deploy key: its copy needs the key set again.
+  const git = await page.request.post('/api/compose-projects', {
+    data: {
+      name: 'api', slug: `${slug}-api`, environment_id: service.environment_id, deploy: false,
+      source: { kind: 'git', repository_url: 'git@github.com:acme/private-api.git', branch: 'main', compose_path: 'docker-compose.yml' },
+    },
+  });
+  expect(git.status()).toBe(202);
+  const gitId = (await git.json()).project.id as string;
+  expect((await page.request.post(`/api/compose-projects/${gitId}/git-access/deploy-key`)).ok()).toBe(true);
+  // The page polls the service list; the new service appears without a reload.
+  await expect(page.getByRole('tabpanel', { name: 'production environment' }).getByRole('row', { name: new RegExp(`${slug}-api`) })).toBeVisible();
   const panel = page.getByRole('tabpanel', { name: 'production environment' });
 
   await panel.getByRole('button', { name: 'Clone environment' }).click();
@@ -81,7 +93,12 @@ test('clones an environment without its domains or values', async ({ page }) => 
   // The copy opens on its own tab with the copied service.
   const tab = page.getByRole('tab', { name: new RegExp(`Staging ${slug}`) });
   await expect(tab).toHaveAttribute('aria-selected', 'true');
-  await expect(tab).toContainText('1 service');
+  await expect(tab).toContainText('2 services');
+  // The result stays on screen after the copy's tab opens, with what still needs a hand.
+  const notice = page.getByRole('status', { name: 'Clone result' });
+  await expect(notice).toContainText(`Created Staging ${slug} with 2 services`);
+  await expect(notice).toContainText(`Set them again before deploying: ${slug}-api-staging`);
+  await expect(notice).not.toContainText(`${service.slug}-staging`);
   const copyPanel = page.getByRole('tabpanel', { name: `Staging ${slug} environment` });
   await expect(copyPanel.getByRole('row', { name: new RegExp(`${service.slug}-staging`) })).toBeVisible();
 
@@ -113,10 +130,10 @@ test('sets service resources in 128 MiB units and redeploys', async ({ page }) =
 
   const form = page.getByRole('form', { name: 'Resource limits' });
   await form.getByLabel('Memory units').fill('3');
-  await expect(form).toContainText('Memory (384 MiB)');
+  await expect(form).toContainText('Memory per container (384 MiB)');
   await form.getByLabel('CPU millicores').fill('750');
   await form.getByRole('button', { name: 'Save limits' }).click();
-  await expect(page.getByText(/limited to 384 MiB \(3 × 128 MiB\) and 0\.75 CPU/)).toBeVisible();
+  await expect(page.getByText(/limited to 384 MiB \(3 × 128 MiB, no swap\) and 0\.75 CPU/)).toBeVisible();
   const saved = await (await page.request.get(`/api/compose-projects/${service.id}`)).json();
   expect(saved.resource_limits).toEqual({ memory_mb: 384, cpu_millis: 750 });
   // Redeployed with the limits.

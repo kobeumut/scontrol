@@ -86,21 +86,7 @@ pub struct LifecycleReport {
 /// left out (previews follow their parent's pull request, not the
 /// environment).
 pub async fn services_of(state: &AppState, environment_id: Uuid) -> ApiResult<Vec<ComposeProject>> {
-    let excluded: HashSet<Uuid> = sqlx::query_scalar::<_, Uuid>(
-        "SELECT preview_project_id FROM preview_deployments
-         UNION SELECT id FROM compose_projects WHERE deleting",
-    )
-    .fetch_all(&state.db)
-    .await?
-    .into_iter()
-    .collect();
-    let mut services: Vec<ComposeProject> = db::compose_projects::list_all(&state.db)
-        .await?
-        .into_iter()
-        .filter(|s| s.environment_id == environment_id && !excluded.contains(&s.id))
-        .collect();
-    services.sort_by(|a, b| a.name.cmp(&b.name).then(a.slug.cmp(&b.slug)));
-    Ok(services)
+    Ok(db::compose_projects::list_in_environment(&state.db, environment_id).await?)
 }
 
 /// A message about `error` that is safe to show: what the API would answer
@@ -287,9 +273,11 @@ pub struct ServiceSummary {
     pub tags: Vec<String>,
     pub domains: Vec<DomainSummary>,
     pub last_deployment: Option<LastDeployment>,
-    /// Effective memory limit in MiB, if any.
+    /// Effective memory limit in MiB **per container** of the service (no
+    /// swap), if any. A service with several containers may use this much
+    /// in each.
     pub memory_mb: Option<u32>,
-    /// Effective CPU limit in thousandths of a CPU, if any.
+    /// Effective CPU limit per container, in thousandths of a CPU, if any.
     pub cpu_millis: Option<u32>,
     pub limit_source: LimitSource,
 }
@@ -300,12 +288,17 @@ pub struct SummaryTotals {
     pub running: usize,
     pub stopped: usize,
     pub failed: usize,
+    /// Services with a deployment queued or running.
     pub deploying: usize,
+    /// Services created without a deployment that never ran one.
+    pub not_deployed: usize,
     pub domains: usize,
-    /// Sum of the memory limits that are set.
+    /// Sum over services of their per-container memory limit (each service
+    /// counted once, whatever its number of containers).
     pub memory_mb: u64,
     /// The same in 128 MiB resource units.
     pub memory_units: u64,
+    /// Sum over services of their per-container CPU limit.
     pub cpu_millis: u64,
     /// Services without a memory limit (not in the sums).
     pub unlimited: usize,
@@ -408,13 +401,21 @@ pub async fn summary(state: &AppState, environment: Environment) -> ApiResult<En
     for service in services {
         let (memory_mb, cpu_millis, limit_source) = effective_limits(&service);
         let service_domains = domains.remove(&service.id).unwrap_or_default();
+        let last_deployment = last.remove(&service.id);
         totals.services += 1;
         totals.domains += service_domains.len();
+        // A service created without deploying is `queued` with no job: it is
+        // not deploying, it was never deployed.
+        let job_active = last_deployment
+            .as_ref()
+            .is_some_and(|d| d.status == "queued" || d.status == "running");
         match service.status {
             DeploymentStatus::Succeeded => totals.running += 1,
             DeploymentStatus::Stopped => totals.stopped += 1,
             DeploymentStatus::Failed | DeploymentStatus::Cancelled => totals.failed += 1,
-            DeploymentStatus::Queued | DeploymentStatus::Running => totals.deploying += 1,
+            DeploymentStatus::Running => totals.deploying += 1,
+            DeploymentStatus::Queued if job_active => totals.deploying += 1,
+            DeploymentStatus::Queued => totals.not_deployed += 1,
         }
         // A static site reserves no container resources.
         if !matches!(service.source, ComposeSource::Static(_)) {
@@ -434,7 +435,7 @@ pub async fn summary(state: &AppState, environment: Environment) -> ApiResult<En
             server_name: servers.get(&service.server_id).cloned(),
             server_id: service.server_id,
             domains: service_domains,
-            last_deployment: last.remove(&service.id),
+            last_deployment,
             memory_mb,
             cpu_millis,
             limit_source,
@@ -679,7 +680,17 @@ pub async fn clone_environment(
             .bind(id)
             .bind(&sealed)
             .fetch_optional(&mut *tx)
-            .await?;
+            .await
+            .map_err(|e| {
+                // Another clone or database took the same port meanwhile.
+                if e.as_database_error()
+                    .is_some_and(|d| d.is_unique_violation())
+                {
+                    ApiError::Conflict("a database port was just taken; retry".into())
+                } else {
+                    ApiError::Db(e)
+                }
+            })?;
             if port.is_none() {
                 return Err(ApiError::Conflict(
                     "no free loopback port for database services".into(),
