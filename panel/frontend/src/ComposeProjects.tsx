@@ -4,14 +4,14 @@ import { placement, ServerSelect } from './Servers';
 import {
   api, ApplicationBuild, ApplicationSpec, BUILD_TOOL_LABELS, BuildTool, ComposeProject, ComposeSource,
   DATABASE_ENGINE_LABELS,
-  Deployment, DeploymentSnapshot, Domain, duration, formatTime, GitAccess, gitCheckout, GitHubApp, gitTransport, isActive, isGitHubHttps,
-  kindLabel, LOCAL_SERVER_ID, LogChunk, Project, Server, RestartPolicy, ServiceInfo, sourceLabel, StaticSiteSpec, useApi,
+  DeployToken, Deployment, DeploymentSnapshot, Domain, duration, formatTime, GitAccess, gitCheckout, GitHubApp, gitTransport, imageRepository, isActive, isGitHubHttps,
+  kindLabel, LOCAL_SERVER_ID, LogChunk, parseTags, Project, Server, RestartPolicy, ServiceInfo, sourceLabel, StaticSiteSpec, timeAgo, useApi,
 } from './api';
 import { ScheduledJobs } from './ScheduledJobs';
 import { DomainOptions } from './DomainOptions';
 import { Terminal } from './Terminal';
 import { Previews } from './Previews';
-import { ErrorLine, StateView, useAction } from './ui';
+import { ErrorLine, StateView, Tags, useAction } from './ui';
 import { LayeredVariables } from './Variables';
 
 type EnvRow = { key: string; value: string };
@@ -70,7 +70,10 @@ function ProjectList({ onOpen, buildTools, initialEnvironmentId }: {
   const labels = environmentLabels(groups.data);
   const [creating, setCreating] = useState(initialEnvironmentId !== undefined);
   const [filter, setFilter] = useState('');
-  const shown = projects.data?.filter((p) => !filter || (groups.data?.find((g) => g.id === filter)?.environments.some((e) => e.id === p.environment_id) ?? false));
+  const [tag, setTag] = useState('');
+  const allTags = [...new Set(projects.data?.flatMap((p) => p.tags) ?? [])].sort();
+  const shown = projects.data?.filter((p) => (!filter || (groups.data?.find((g) => g.id === filter)?.environments.some((e) => e.id === p.environment_id) ?? false))
+    && (!tag || p.tags.includes(tag)));
 
   return <section className="panel">
     <div className="panel-title">
@@ -80,18 +83,24 @@ function ProjectList({ onOpen, buildTools, initialEnvironmentId }: {
     <p className="hint">Everything the panel deploys, across all projects: Compose projects (Git or raw), single-service applications (image, Dockerfile, or an automatic builder), static sites served by Nginx, and databases. Each one lives in an environment of a project.</p>
     {creating && <CreateProjectForm projects={groups.data} buildTools={buildTools} initialEnvironmentId={initialEnvironmentId}
       onCreated={(id) => { setCreating(false); onOpen(id); }} />}
-    {(groups.data?.length ?? 0) > 1 && <div className="toolbar">
-      <label className="inline">Show<select aria-label="Filter by project" value={filter} onChange={(e) => setFilter(e.target.value)}>
+    {((groups.data?.length ?? 0) > 1 || allTags.length > 0) && <div className="toolbar">
+      {(groups.data?.length ?? 0) > 1 && <label className="inline">Show<select aria-label="Filter by project" value={filter} onChange={(e) => setFilter(e.target.value)}>
         <option value="">all projects</option>
         {groups.data?.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
-      </select></label>
+      </select></label>}
+      {allTags.length > 0 && <label className="inline">Tag<select aria-label="Filter by tag" value={tag} onChange={(e) => setTag(e.target.value)}>
+        <option value="">all tags</option>
+        {allTags.map((t) => <option key={t} value={t}>{t}</option>)}
+      </select></label>}
     </div>}
     <StateView state={projects} />
     {shown && <table className="stack-narrow"><thead><tr><th>Service</th><th>Slug</th><th>Project / environment</th><th>Type</th><th>Status</th></tr></thead><tbody>
       {shown.length === 0
-        ? <tr><td colSpan={5} className="empty">{projects.data?.length ? 'No services in this project yet.' : 'No services yet. Create one with “New service”, or install an application from Templates.'}</td></tr>
+        ? <tr><td colSpan={5} className="empty">{projects.data?.length ? 'No services match the filter.' : 'No services yet. Create one with “New service”, or install an application from Templates.'}</td></tr>
         : shown.map((project) => <tr key={project.id} className="clickable" onClick={() => onOpen(project.id)}>
-          <td data-label="Service"><button className="link strong" onClick={() => onOpen(project.id)}>{project.name}</button></td>
+          <td data-label="Service"><button className="link strong" onClick={() => onOpen(project.id)}>{project.name}</button>
+            {project.description && <div className="small muted row-note wrap-anywhere">{project.description.length > 120 ? `${project.description.slice(0, 120)}…` : project.description}</div>}
+            <Tags tags={project.tags} /></td>
           <td data-label="Slug" className="mono">{project.slug}</td>
           <td data-label="Project / environment">{labels.get(project.environment_id) ?? '—'}</td>
           <td data-label="Type">{sourceLabel(project.source)}</td>
@@ -445,9 +454,11 @@ function ProjectDetail({ id, onBack, onOpen, onOpenProject }: {
           ? <>{onOpenProject ? <button className="link" onClick={() => onOpenProject(owner.id)}>{owner.name}</button> : owner.name} / {environment?.name}</>
           : '—'}</dd></div>
         <div><dt>Type</dt><dd>{kindLabel(project.data.source)}</dd></div>
+        {project.data.template_id && <div><dt>Template</dt><dd className="mono">{project.data.template_id}</dd></div>}
         <div><dt>Server</dt><dd>{serverName}</dd></div>
         <div className="wide"><dt>Source</dt><dd><SourceSummary source={project.data.source} /></dd></div>
       </dl>
+      <ServiceDetails project={project.data} onSaved={project.reload} />
       <div className="toolbar">
         <button className="action" disabled={action.busy} onClick={deploy}>Deploy</button>
         {!isStatic && <label className="check"><input type="checkbox" checked={pull} onChange={(e) => setPull(e.target.checked)} /> pull images</label>}
@@ -475,12 +486,149 @@ function ProjectDetail({ id, onBack, onOpen, onOpenProject }: {
         hint="Write-only. Merged at each deployment: project → environment → this service, the most specific value wins. Stored values are never shown again." />
       {!isStatic && <SharedNetworkPanel key={id} projectId={id} />}
       <RegistryPanel projectId={id} />
+      {project.data.source.kind !== 'database' && <DeployTokens projectId={id} source={project.data.source} />}
       {gitCheckout(project.data.source) && <GitAccessPanel projectId={id} />}
       {gitCheckout(project.data.source) && <Webhook projectId={id} />}
       {gitCheckout(project.data.source) && <Previews projectId={id} onOpenProject={onOpen} />}
       </div>
     </>}
   </section>;
+}
+
+/** Description and tags of a service, with an editor; neither affects a deployment. */
+function ServiceDetails({ project, onSaved }: { project: ComposeProject; onSaved: () => void }) {
+  const [editing, setEditing] = useState(false);
+  const [description, setDescription] = useState('');
+  const [tagText, setTagText] = useState('');
+  const action = useAction();
+  const open = () => {
+    setDescription(project.description); setTagText(project.tags.join(', ')); action.fail(undefined); setEditing(true);
+  };
+  const save = (event: FormEvent) => {
+    event.preventDefault();
+    const tags = parseTags(tagText);
+    if (tags.length > 10) { action.fail('A service can have at most 10 tags.'); return; }
+    action.run(async () => {
+      await api(`/compose-projects/${project.id}`, { method: 'PATCH', body: { description, tags } });
+      setEditing(false); onSaved();
+    });
+  };
+  if (!editing) {
+    return <div className="card" role="group" aria-label="Description and tags">
+      {project.description ? <p className="pre-wrap">{project.description}</p> : <p className="muted">No description.</p>}
+      <Tags tags={project.tags} />
+      <div className="toolbar"><button className="link" onClick={open}>Edit description and tags</button></div>
+    </div>;
+  }
+  return <form className="card" onSubmit={save} aria-label="Edit description and tags">
+    <label>Description
+      <textarea rows={3} maxLength={500} value={description} onChange={(e) => setDescription(e.target.value)} />
+      <span className="small muted">{description.length}/500</span>
+    </label>
+    <label>Tags (separated by commas)
+      <input className="mono" pattern="[a-z0-9\-, ]*" placeholder="production, billing" value={tagText}
+        onChange={(e) => setTagText(e.target.value.toLowerCase())} />
+    </label>
+    <p className="hint">Up to 10 tags of lowercase letters, digits and hyphens, 32 characters each. The service list can be filtered by tag.</p>
+    <ErrorLine error={action.error} />
+    <div className="toolbar">
+      <button className="action" disabled={action.busy}>{action.busy ? 'Saving…' : 'Save'}</button>
+      <button type="button" className="ghost" disabled={action.busy} onClick={() => setEditing(false)}>Cancel</button>
+    </div>
+  </form>;
+}
+
+/**
+ * CI tokens that can only start a deployment of this service. The token is
+ * shown once, when it is created; the panel keeps a hash of it.
+ */
+function DeployTokens({ projectId, source }: { projectId: string; source: ComposeSource }) {
+  const base = `/compose-projects/${projectId}/deploy-tokens`;
+  const tokens = useApi<DeployToken[]>(base);
+  const [creating, setCreating] = useState(false);
+  const [name, setName] = useState('');
+  const [expires, setExpires] = useState('');
+  const [created, setCreated] = useState<{ name: string; token: string }>();
+  const [copied, setCopied] = useState(false);
+  const action = useAction();
+  const storedImage = source.kind === 'application' && source.build.type === 'image' ? source.build.image : undefined;
+  const imageApp = storedImage !== undefined;
+  const endpoint = `${window.location.origin}/api/deploy-tokens/deploy`;
+  const example = [
+    `curl -fsS -X POST ${endpoint} \\`,
+    '  -H "Authorization: Bearer $SCONTROL_DEPLOY_TOKEN"',
+  ].join('\n');
+  const imageExample = [
+    `curl -fsS -X POST ${endpoint} \\`,
+    '  -H "Authorization: Bearer $SCONTROL_DEPLOY_TOKEN" \\',
+    '  -H "Content-Type: application/json" \\',
+    `  -d '{"image": "${imageRepository(storedImage ?? '')}:1.2.3"}'`,
+  ].join('\n');
+
+  const create = (event: FormEvent) => {
+    event.preventDefault();
+    action.run(async () => {
+      const result = await api<{ deploy_token: DeployToken; token: string }>(base, {
+        method: 'POST', body: { name: name.trim(), expires_in_days: expires ? Number(expires) : null },
+      });
+      setCreated({ name: result.deploy_token.name, token: result.token });
+      setCopied(false); setCreating(false); setName(''); setExpires('');
+      tokens.reload();
+    });
+  };
+  const revoke = (token: DeployToken) => {
+    if (!window.confirm(`Revoke ${token.name}? Anything deploying with it stops working immediately.`)) return;
+    action.run(async () => { await api(`${base}/${token.id}`, { method: 'DELETE' }); tokens.reload(); });
+  };
+  const copy = (value: string) => navigator.clipboard?.writeText(value).then(() => setCopied(true)).catch(() => undefined);
+  const status = (token: DeployToken) => token.revoked_at ? 'revoked'
+    : token.expires_at && new Date(token.expires_at) < new Date() ? 'expired' : 'active';
+
+  return <>
+    <div className="panel-title subsection">
+      <h3>Deploy tokens</h3>
+      {!creating && <button className="ghost" onClick={() => { setCreating(true); setCreated(undefined); action.fail(undefined); }}>New token</button>}
+    </div>
+    <p className="hint">A token can only start a deployment of this service, nothing else. Put it in your CI as a secret and call the endpoint below; the deployment shows up here with the trigger <span className="mono">token</span>.</p>
+    {created && <div className="card" role="status">
+      <strong>Copy the token for {created.name} now. It is not shown again.</strong>
+      <div className="secret mono">{created.token}</div>
+      <div className="toolbar">
+        <button className="ghost" onClick={() => copy(created.token)}>{copied ? 'Copied' : 'Copy'}</button>
+        <button className="ghost" onClick={() => setCreated(undefined)}>Done</button>
+      </div>
+    </div>}
+    {creating && <form className="card" onSubmit={create}>
+      <div className="grid2">
+        <label>Name<input required maxLength={100} placeholder="github-actions" value={name} onChange={(e) => setName(e.target.value)} /></label>
+        <label>Expires after (days)<input type="number" min={1} max={3650} placeholder="never" value={expires} onChange={(e) => setExpires(e.target.value)} /></label>
+      </div>
+      <ErrorLine error={action.error} />
+      <div className="toolbar">
+        <button className="action" disabled={action.busy}>{action.busy ? 'Creating…' : 'Create token'}</button>
+        <button type="button" className="ghost" onClick={() => setCreating(false)}>Cancel</button>
+      </div>
+    </form>}
+    <StateView state={tokens} />
+    {!creating && <ErrorLine error={action.error} />}
+    {tokens.data && <table className="compact"><thead><tr><th>Name</th><th>Last used</th><th>Status</th><th /></tr></thead><tbody>
+      {tokens.data.length === 0 ? <tr><td colSpan={4} className="empty">No deploy tokens.</td></tr>
+        : tokens.data.map((token) => <tr key={token.id} className={token.revoked_at ? 'muted' : ''}>
+          <td className="wrap-anywhere"><strong>{token.name}</strong><div className="mono small muted">scd_{token.prefix}_…</div></td>
+          <td className="small" title={formatTime(token.last_used_at)}>{token.last_used_at ? timeAgo(token.last_used_at) : 'never'}</td>
+          <td className="small">{status(token) === 'active'
+            ? (token.expires_at ? `expires ${formatTime(token.expires_at)}` : 'no expiry')
+            : <span className="badge failed">{status(token)}</span>}</td>
+          <td className="actions">{!token.revoked_at && <button className="link danger" disabled={action.busy} onClick={() => revoke(token)}>revoke</button>}</td>
+        </tr>)}
+    </tbody></table>}
+    <p className="hint">Deploy from CI with the token in <span className="mono">SCONTROL_DEPLOY_TOKEN</span>:</p>
+    <pre className="snippet" aria-label="Example deploy command">{example}</pre>
+    {imageApp && <>
+      <p className="hint">This service runs <span className="mono">{storedImage}</span>. Name another tag or digest of the same image to deploy that one for this deployment only (the stored image is not changed). A different repository is refused, so a token can publish a new build but never run something else:</p>
+      <pre className="snippet" aria-label="Example deploy command with an image">{imageExample}</pre>
+    </>}
+  </>;
 }
 
 /**

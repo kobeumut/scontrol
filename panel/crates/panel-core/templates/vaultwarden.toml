@@ -1,0 +1,18 @@
+id = "vaultwarden"
+name = "Vaultwarden"
+description = "Bitwarden-compatible password manager server (SQLite). Browsers and apps need HTTPS, so bind a domain with HTTPS. The admin page stays off until you add an ADMIN_TOKEN variable."
+category = "security"
+compose = "vaultwarden.yml"
+suggested_domain = { service = "vaultwarden", port = 80 }
+
+[[variables]]
+name = "DOMAIN"
+label = "Public URL (for example https://vault.example.com)"
+generator = "input"
+default = "http://localhost"
+
+[[variables]]
+name = "SIGNUPS_ALLOWED"
+label = "Allow sign-ups (true or false); set false once your account exists"
+generator = "input"
+default = "true"

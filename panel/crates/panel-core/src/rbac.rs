@@ -87,7 +87,9 @@ impl Permission {
             Permission::ProjectsDelete => "Delete projects and environments",
             Permission::ServicesRead => "See services, deployments, logs, and domains",
             Permission::ServicesCreate => "Create services",
-            Permission::ServicesUpdate => "Change domains, Git access, registries, and webhooks",
+            Permission::ServicesUpdate => {
+                "Change domains, Git access, registries, webhooks, and a service's description and tags"
+            }
             Permission::ServicesDelete => "Delete services",
             Permission::ServicesDeploy => "Deploy, stop, cancel, and roll back services",
             Permission::ServicesTerminal => "Open an interactive shell inside a service container",

@@ -250,6 +250,41 @@ pub enum ComposeSource {
 }
 
 impl ComposeSource {
+    /// This source with `image` in place of an image application's own
+    /// image, for a deployment that names one (`caprover deploy -i`).
+    ///
+    /// The new image must stay in the stored image's registry and
+    /// repository: only its tag or `@sha256` digest may differ. Whoever may
+    /// deploy a service may not choose what the service runs (that is
+    /// `services:create`, and nothing edits it afterwards); an arbitrary
+    /// image would hand the service's variables, volumes and domain to
+    /// code of the caller's choosing. A deploy token therefore means
+    /// "publish a new build of this image", not "run anything". The result
+    /// also goes through [`ApplicationSpec::validate`]; a source that is not
+    /// an image application has nothing to replace.
+    pub fn with_image_override(&self, image: &str) -> Result<ComposeSource, String> {
+        const NOT_AN_IMAGE_APP: &str = "an image can only be given for an image application";
+        let ComposeSource::Application(spec) = self else {
+            return Err(NOT_AN_IMAGE_APP.into());
+        };
+        let ApplicationBuild::Image { image: stored } = &spec.build else {
+            return Err(NOT_AN_IMAGE_APP.into());
+        };
+        let same_repository =
+            validate::image_repository(image) == validate::image_repository(stored);
+        let mut spec = spec.clone();
+        spec.build = ApplicationBuild::Image {
+            image: image.to_string(),
+        };
+        spec.validate()?;
+        if !same_repository {
+            return Err("the image must stay in the service's image repository; \
+                        only its tag or digest can change"
+                .into());
+        }
+        Ok(ComposeSource::Application(spec))
+    }
+
     /// Repository URL and branch for sources that deploy from Git.
     pub fn git_checkout(&self) -> Option<(&str, &str)> {
         match self {
@@ -763,6 +798,16 @@ pub struct ComposeProject {
     #[serde(default)]
     pub server_id: Uuid,
     pub source: ComposeSource,
+    /// What the service is for, at most 500 characters (shown in lists).
+    #[serde(default)]
+    pub description: String,
+    /// Grouping labels (`[a-z0-9-]{1,32}`, at most 10) the service list
+    /// filters by.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// The catalogue template the service was installed from, if any.
+    #[serde(default)]
+    pub template_id: Option<String>,
     pub status: DeploymentStatus,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -1101,6 +1146,61 @@ pub mod validate {
         SERVICE_NAME_RE.is_match(name)
     }
 
+    /// Longest service description, in characters.
+    pub const MAX_SERVICE_DESCRIPTION: usize = 500;
+    /// Most tags one service can carry.
+    pub const MAX_SERVICE_TAGS: usize = 10;
+
+    /// A service tag (CapRover-style grouping label): `[a-z0-9-]{1,32}`.
+    pub fn is_valid_service_tag(tag: &str) -> bool {
+        (1..=32).contains(&tag.len())
+            && tag
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    }
+
+    /// Checks a tag list and returns it without repeats, in the order given:
+    /// every tag must be valid and at most [`MAX_SERVICE_TAGS`] remain. The
+    /// message is safe to show to the user.
+    pub fn normalize_service_tags(tags: &[String]) -> Result<Vec<String>, String> {
+        let mut seen: Vec<String> = Vec::with_capacity(tags.len());
+        for tag in tags {
+            let tag = tag.trim();
+            if !is_valid_service_tag(tag) {
+                return Err(
+                    "invalid tag; tags are 1–32 characters of lowercase letters, digits and `-`"
+                        .into(),
+                );
+            }
+            if !seen.iter().any(|t| t == tag) {
+                seen.push(tag.to_string());
+            }
+        }
+        if seen.len() > MAX_SERVICE_TAGS {
+            return Err(format!("at most {MAX_SERVICE_TAGS} tags per service"));
+        }
+        Ok(seen)
+    }
+
+    /// Trims a service description and checks it: at most
+    /// [`MAX_SERVICE_DESCRIPTION`] characters and no control characters
+    /// other than line breaks and tabs.
+    pub fn normalize_service_description(description: &str) -> Result<String, String> {
+        let description = description.trim();
+        if description.chars().count() > MAX_SERVICE_DESCRIPTION {
+            return Err(format!(
+                "description is at most {MAX_SERVICE_DESCRIPTION} characters"
+            ));
+        }
+        if description
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+        {
+            return Err("description contains control characters".into());
+        }
+        Ok(description.to_string())
+    }
+
     /// A Docker image reference: `[registry[:port]/]path[:tag][@sha256:digest]`
     /// with lowercase path components. No option-looking or whitespace input.
     pub fn is_valid_image_reference(image: &str) -> bool {
@@ -1115,6 +1215,22 @@ pub mod validate {
         ))
         .unwrap()
     });
+
+    /// The registry and repository of an image reference: everything before
+    /// its tag and digest (`ghcr.io/acme/shop:1.0` and
+    /// `ghcr.io/acme/shop@sha256:…` both give `ghcr.io/acme/shop`). Spelling
+    /// variants of one repository (`nginx` and `docker.io/library/nginx`)
+    /// are different here; callers that compare repositories refuse the
+    /// unknown rather than guess. Expects a valid reference.
+    pub fn image_repository(image: &str) -> &str {
+        let name = image.split_once('@').map_or(image, |(name, _)| name);
+        match name.rfind(':') {
+            // A colon after the last `/` starts the tag; one before it is a
+            // registry port (`localhost:5000/app`).
+            Some(colon) if !name[colon..].contains('/') => &name[..colon],
+            _ => name,
+        }
+    }
 
     /// A path relative to a source tree: no leading `/`, no empty, `.` or
     /// `..` segments. `allow_root` additionally accepts `.` for the tree
@@ -1393,6 +1509,60 @@ pub mod validate {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn image_repository_drops_the_tag_and_digest_only() {
+            let digest = format!("@sha256:{}", "a".repeat(64));
+            for (image, repository) in [
+                ("nginx", "nginx"),
+                ("nginx:1.27-alpine", "nginx"),
+                ("ghcr.io/acme/shop:1.0", "ghcr.io/acme/shop"),
+                ("ghcr.io/acme/shop", "ghcr.io/acme/shop"),
+                ("localhost:5000/app", "localhost:5000/app"),
+                ("localhost:5000/app:2", "localhost:5000/app"),
+                (
+                    "registry.example:443/a/b/c:v1",
+                    "registry.example:443/a/b/c",
+                ),
+                (&format!("ghcr.io/acme/shop{digest}"), "ghcr.io/acme/shop"),
+                (
+                    &format!("ghcr.io/acme/shop:1.0{digest}"),
+                    "ghcr.io/acme/shop",
+                ),
+            ] {
+                assert!(is_valid_image_reference(image), "{image}");
+                assert_eq!(image_repository(image), repository, "{image}");
+            }
+        }
+
+        #[test]
+        fn service_tags_and_descriptions_are_validated() {
+            let tags = |list: &[&str]| list.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+            for ok in ["a", "prod", "team-1", "0", "-", &"x".repeat(32)] {
+                assert!(is_valid_service_tag(ok), "{ok:?}");
+            }
+            for bad in ["", "Prod", "a b", "a_b", "é", "a.b", &"x".repeat(33)] {
+                assert!(!is_valid_service_tag(bad), "{bad:?}");
+            }
+            // Repeats collapse; order is kept; whitespace around a tag is trimmed.
+            assert_eq!(
+                normalize_service_tags(&tags(&["b", " a ", "b"])).unwrap(),
+                ["b", "a"]
+            );
+            assert!(normalize_service_tags(&tags(&["ok", "Bad"])).is_err());
+            let eleven: Vec<String> = (0..11).map(|i| format!("t{i}")).collect();
+            assert!(normalize_service_tags(&eleven).is_err());
+            assert_eq!(normalize_service_tags(&eleven[..10]).unwrap().len(), 10);
+
+            assert_eq!(
+                normalize_service_description("  Billing API\nowned by team A \n").unwrap(),
+                "Billing API\nowned by team A"
+            );
+            assert!(normalize_service_description(&"é".repeat(500)).is_ok());
+            assert!(normalize_service_description(&"é".repeat(501)).is_err());
+            assert!(normalize_service_description("bell\u{7}").is_err());
+            assert!(normalize_service_description("a\u{1b}[31mred").is_err());
+        }
 
         #[test]
         fn backup_inputs_are_validated() {
@@ -1759,6 +1929,76 @@ mod spec_tests {
         assert!(bad.validate().is_err());
         assert_eq!(built_image_tag("shop"), "scontrol-app/shop:latest");
         assert!(validate::is_valid_image_reference(&built_image_tag("shop")));
+    }
+
+    fn image_app(image: &str) -> ComposeSource {
+        let spec: ApplicationSpec = serde_json::from_value(serde_json::json!({
+            "build": { "type": "image", "image": image },
+        }))
+        .unwrap();
+        ComposeSource::Application(Box::new(spec))
+    }
+
+    fn image_of(source: &ComposeSource) -> String {
+        match source {
+            ComposeSource::Application(spec) => match &spec.build {
+                ApplicationBuild::Image { image } => image.clone(),
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A deployment may change the tag or digest of the service's image and
+    /// nothing else: not the registry, not the repository.
+    #[test]
+    fn an_image_override_keeps_the_stored_repository() {
+        let digest = format!("@sha256:{}", "b".repeat(64));
+        let source = image_app("ghcr.io/acme/shop:1.0");
+        for ok in [
+            "ghcr.io/acme/shop:2.0",
+            "ghcr.io/acme/shop",
+            &format!("ghcr.io/acme/shop{digest}"),
+        ] {
+            let replaced = source
+                .with_image_override(ok)
+                .unwrap_or_else(|e| panic!("{ok}: {e}"));
+            assert_eq!(image_of(&replaced), ok);
+        }
+        for foreign in [
+            "evil.example/x:1",
+            "ghcr.io/acme/other:1",
+            "ghcr.io/acme/shop/sub:1",
+            "ghcr.io/acme/sho:1",
+            "ghcr.io/acme/shop-two:1",
+            "ghcr.io/other/shop:1.0",
+            "docker.io/ghcr.io/acme/shop:1",
+            "shop:1.0",
+            "localhost:5000/ghcr.io/acme/shop:1",
+        ] {
+            assert!(source.with_image_override(foreign).is_err(), "{foreign}");
+        }
+        // A repository with a registry port is compared as a whole.
+        let local = image_app("localhost:5000/app:1");
+        assert!(local.with_image_override("localhost:5000/app:2").is_ok());
+        assert!(local.with_image_override("localhost:5001/app:2").is_err());
+        assert!(local.with_image_override("localhost/app:2").is_err());
+        // An unknown spelling of the same image is refused, not guessed.
+        let hub = image_app("nginx:1.27");
+        assert!(hub.with_image_override("nginx:1.27.1").is_ok());
+        assert!(hub
+            .with_image_override("docker.io/library/nginx:1.27.1")
+            .is_err());
+        // Malformed references still fail validation first.
+        assert!(source
+            .with_image_override("ghcr.io/acme/shop:1.0 --privileged")
+            .is_err());
+        assert!(source.with_image_override("").is_err());
+        // Only image applications take an override.
+        let compose = ComposeSource::Raw {
+            compose_yaml: "services: {}".into(),
+        };
+        assert!(compose.with_image_override("nginx:1").is_err());
     }
 
     #[test]

@@ -1,0 +1,24 @@
+id = "gitea"
+name = "Gitea"
+description = "Self-hosted Git service with PostgreSQL. Git works over HTTPS only (SSH is off, nothing is published). Register your account as soon as the domain is bound: the first account becomes the administrator."
+category = "devtools"
+compose = "gitea.yml"
+suggested_domain = { service = "gitea", port = 3000 }
+
+[[variables]]
+name = "ROOT_URL"
+label = "Public URL, with a trailing slash (for example https://git.example.com/)"
+generator = "input"
+default = "http://localhost:3000/"
+
+[[variables]]
+name = "SECRET_KEY"
+label = "Secret key"
+generator = "hex"
+length = 64
+
+[[variables]]
+name = "DB_PASSWORD"
+label = "Database password"
+generator = "password"
+length = 32

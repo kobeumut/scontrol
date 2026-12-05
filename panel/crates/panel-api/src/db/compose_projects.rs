@@ -17,6 +17,9 @@ struct ProjectRecord {
     env_layered: bool,
     server_id: Uuid,
     source: serde_json::Value,
+    description: String,
+    tags: Vec<String>,
+    template_id: Option<String>,
     status: String,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
@@ -33,6 +36,9 @@ impl ProjectRecord {
             env_layered: self.env_layered,
             server_id: self.server_id,
             source: serde_json::from_value(self.source)?,
+            description: self.description,
+            tags: self.tags,
+            template_id: self.template_id,
             status: DeploymentStatus::from_str(&self.status).map_err(anyhow::Error::msg)?,
             created_at: self.created_at,
             updated_at: self.updated_at,
@@ -157,8 +163,8 @@ pub async fn create_in(
         r#"INSERT INTO compose_projects
                (id, name, slug, owner_user_id, environment_id, env_layered, source)
            VALUES ($1, $2, $3, $4, $5, TRUE, $6)
-           RETURNING id, name, slug, owner_user_id, environment_id, env_layered, server_id, source, status,
-                     created_at, updated_at"#,
+           RETURNING id, name, slug, owner_user_id, environment_id, env_layered, server_id, source,
+                     description, tags, template_id, status, created_at, updated_at"#,
         id,
         name,
         slug,
@@ -174,7 +180,7 @@ pub async fn create_in(
 pub async fn find_by_id(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<ComposeProject>> {
     let record = sqlx::query_as!(
         ProjectRecord,
-        "SELECT id, name, slug, owner_user_id, environment_id, env_layered, server_id, source, status, created_at, updated_at FROM compose_projects WHERE id = $1",
+        "SELECT id, name, slug, owner_user_id, environment_id, env_layered, server_id, source, description, tags, template_id, status, created_at, updated_at FROM compose_projects WHERE id = $1",
         id,
     )
     .fetch_optional(pool)
@@ -185,7 +191,7 @@ pub async fn find_by_id(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<Compos
 pub async fn list_all(pool: &PgPool) -> anyhow::Result<Vec<ComposeProject>> {
     let records = sqlx::query_as!(
         ProjectRecord,
-        "SELECT id, name, slug, owner_user_id, environment_id, env_layered, server_id, source, status, created_at, updated_at FROM compose_projects ORDER BY created_at DESC",
+        "SELECT id, name, slug, owner_user_id, environment_id, env_layered, server_id, source, description, tags, template_id, status, created_at, updated_at FROM compose_projects ORDER BY created_at DESC",
     )
     .fetch_all(pool)
     .await?;
@@ -274,6 +280,78 @@ pub async fn enqueue_deployment_in(
     .execute(&mut **tx)
     .await?;
     record.into_info()
+}
+
+/// Queues a deployment requested with a deploy token: `trigger = 'token'`,
+/// the token that asked, and (image applications only) the image to deploy
+/// this once. Images are pulled, since a CI deploy exists to get what it
+/// just pushed. The job and its token columns commit together.
+pub async fn enqueue_token_deployment(
+    pool: &PgPool,
+    id: Uuid,
+    project_id: Uuid,
+    log_path: &str,
+    deploy_token_id: Uuid,
+    image_override: Option<&str>,
+) -> anyhow::Result<DeploymentInfo> {
+    let mut tx = pool.begin().await?;
+    let info =
+        enqueue_deployment_in(&mut tx, id, project_id, log_path, true, "token", None).await?;
+    sqlx::query(
+        "UPDATE compose_deployments SET deploy_token_id = $1, image_override = $2 WHERE id = $3",
+    )
+    .bind(deploy_token_id)
+    .bind(image_override)
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(info)
+}
+
+/// Deployments of the service waiting in the queue.
+pub async fn queued_count(pool: &PgPool, project_id: Uuid) -> sqlx::Result<i64> {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM compose_deployments WHERE project_id = $1 AND status = 'queued'",
+    )
+    .bind(project_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// The image a deployment was queued with instead of the service's own
+/// (a deploy token request for an image application).
+pub async fn deployment_image_override(
+    pool: &PgPool,
+    deployment_id: Uuid,
+) -> sqlx::Result<Option<String>> {
+    let image: Option<Option<String>> =
+        sqlx::query_scalar("SELECT image_override FROM compose_deployments WHERE id = $1")
+            .bind(deployment_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(image.flatten())
+}
+
+/// Replaces the description and, when given, the tags (already validated
+/// by the caller). `false` if the service does not exist.
+pub async fn update_details(
+    pool: &PgPool,
+    id: Uuid,
+    description: Option<&str>,
+    tags: Option<&[String]>,
+) -> sqlx::Result<bool> {
+    let result = sqlx::query(
+        "UPDATE compose_projects
+         SET description = COALESCE($2, description), tags = COALESCE($3, tags), updated_at = now()
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(description)
+    .bind(tags)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() == 1)
 }
 
 /// Lock shared by the claim query and preview teardown (see

@@ -1,4 +1,5 @@
 pub mod api_keys;
+pub mod deploy_tokens;
 pub mod password;
 pub mod session;
 pub mod totp;

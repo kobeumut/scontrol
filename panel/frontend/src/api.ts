@@ -99,6 +99,12 @@ export type DeploymentStatus = 'queued' | 'running' | 'succeeded' | 'failed' | '
 
 export type ComposeProject = {
   id: string; name: string; slug: string; status: DeploymentStatus; source: ComposeSource;
+  /** What the service is for (at most 500 characters); empty when unset. */
+  description: string;
+  /** Grouping labels, `[a-z0-9-]{1,32}`, at most 10. */
+  tags: string[];
+  /** The catalogue template the service was installed from, if any. */
+  template_id: string | null;
   /** Environment (of a project) the service inherits variables from. */
   environment_id: string;
   /** Server (agent) the service runs on; the nil UUID is this host. */
@@ -107,6 +113,23 @@ export type ComposeProject = {
   env_layered: boolean;
   created_at: string; updated_at: string;
 };
+
+/** A CI token that can only queue a deployment of one service; the secret itself is shown once, at creation. */
+export type DeployToken = {
+  id: string; compose_project_id: string; name: string; prefix: string;
+  expires_at: string | null; last_used_at: string | null; revoked_at: string | null; created_at: string;
+};
+
+/** An image reference without its tag and digest (`ghcr.io/org/app:1.0` → `ghcr.io/org/app`); mirrors the API. */
+export function imageRepository(image: string): string {
+  const name = image.split('@')[0];
+  const colon = name.lastIndexOf(':');
+  return colon >= 0 && !name.slice(colon).includes('/') ? name.slice(0, colon) : name;
+}
+
+/** Splits what was typed into tags: commas and spaces separate, case is folded. */
+export const parseTags = (text: string): string[] =>
+  [...new Set(text.split(/[,\s]+/).map((tag) => tag.trim().toLowerCase()).filter(Boolean))];
 
 export type Environment = {
   id: string; project_id: string; name: string; slug: string; service_count: number;

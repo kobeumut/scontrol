@@ -57,6 +57,7 @@ pub fn app_state(pool: PgPool, adapter: Arc<MockAdapter>) -> AppState {
         ),
         agent: adapter,
         api_keys: Default::default(),
+        deploy_tokens: Default::default(),
         cookie_cipher: CookieCipher::new(&key),
         session_ttl_hours: 1,
         deploy_queue: DeployQueue::new(),

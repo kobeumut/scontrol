@@ -194,12 +194,14 @@ async fn install(
             ApiError::Internal(e)
         }
     })?;
-    sqlx::query("UPDATE compose_projects SET server_id = $1 WHERE id = $2")
+    sqlx::query("UPDATE compose_projects SET server_id = $1, template_id = $2 WHERE id = $3")
         .bind(server_id)
+        .bind(&template.meta.id)
         .bind(project.id)
         .execute(&mut *tx)
         .await?;
     project.server_id = server_id;
+    project.template_id = Some(template.meta.id.clone());
     // No worker may see a partially initialized service on the wrong host.
     env_layers::replace_in(
         &mut tx,
@@ -240,4 +242,102 @@ async fn install(
             suggested_domain: template.meta.suggested_domain.clone(),
         }),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::test_support;
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use panel_core::adapters::mock::MockAdapter;
+    use serde_json::{json, Value};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    async fn call(
+        router: &axum::Router,
+        cookie: &str,
+        method: Method,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("cookie", cookie);
+        if body.is_some() {
+            request = request.header("content-type", "application/json");
+        }
+        let request = request
+            .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    /// The service remembers its template, and the catalogue lists the
+    /// templates added with deploy tokens (CapRover one-click apps).
+    #[tokio::test]
+    async fn an_install_records_its_template() {
+        let pool = test_support::test_pool().await;
+        let state = test_support::app_state(pool.clone(), Arc::new(MockAdapter::new()));
+        let admin = test_support::user(&pool, true).await;
+        let cookie = test_support::session_cookie(&state, admin.id).await;
+        let router = crate::routes::build_router(state);
+
+        let (_, catalogue) = call(&router, &cookie, Method::GET, "/api/templates", None).await;
+        let ids: Vec<&str> = catalogue
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].as_str().unwrap())
+            .collect();
+        for id in ["n8n", "gitea", "memos", "adminer", "vaultwarden"] {
+            assert!(ids.contains(&id), "{id} missing from {ids:?}");
+        }
+
+        let slug = format!("kuma{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+        let (status, installed) = call(
+            &router,
+            &cookie,
+            Method::POST,
+            "/api/templates/uptime-kuma/install",
+            Some(json!({ "name": "Kuma", "slug": slug, "deploy": false })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{installed}");
+        assert_eq!(installed["project"]["template_id"], "uptime-kuma");
+        let id = installed["project"]["id"].as_str().unwrap();
+        let (_, shown) = call(
+            &router,
+            &cookie,
+            Method::GET,
+            &format!("/api/compose-projects/{id}"),
+            None,
+        )
+        .await;
+        assert_eq!(shown["template_id"], "uptime-kuma");
+
+        // A service made any other way has none.
+        let (_, created) = call(
+            &router,
+            &cookie,
+            Method::POST,
+            "/api/compose-projects",
+            Some(json!({
+                "name": "Plain", "deploy": false,
+                "slug": format!("plain{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
+                "source": { "kind": "raw", "compose_yaml": "services: {}" },
+            })),
+        )
+        .await;
+        assert!(created["project"]["template_id"].is_null());
+    }
 }

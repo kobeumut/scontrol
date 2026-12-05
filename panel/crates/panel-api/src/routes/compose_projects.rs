@@ -41,7 +41,7 @@ use uuid::Uuid;
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/", get(list).post(create))
-        .route("/:id", get(show).delete(remove))
+        .route("/:id", get(show).patch(update_details).delete(remove))
         .route("/:id/deploy", post(deploy))
         .route("/:id/rollback/:deployment_id", post(rollback))
         .route("/:id/environment", put(replace_environment))
@@ -87,6 +87,7 @@ pub fn router() -> Router<AppState> {
                 .put(update_webhook)
                 .delete(disable_webhook),
         )
+        .merge(super::deploy_tokens::service_router())
         .merge(super::scheduled_jobs::router())
         .merge(super::domain_options::router())
         .merge(super::terminal::router())
@@ -94,11 +95,22 @@ pub fn router() -> Router<AppState> {
         .merge(super::shared_network::router())
 }
 
+#[derive(Deserialize)]
+struct ListQuery {
+    /// Only the services carrying this tag.
+    #[serde(default)]
+    tag: Option<String>,
+}
+
 async fn list(
     Authenticated(principal): Authenticated,
     State(state): State<AppState>,
+    Query(query): Query<ListQuery>,
 ) -> ApiResult<Json<Vec<ComposeProject>>> {
-    let projects = db::compose_projects::list_all(&state.db).await?;
+    let mut projects = db::compose_projects::list_all(&state.db).await?;
+    if let Some(tag) = &query.tag {
+        projects.retain(|service| service.tags.contains(tag));
+    }
     if principal.authority.user.superuser && principal.api_key_id.is_none() {
         return Ok(Json(projects));
     }
@@ -134,6 +146,59 @@ async fn show(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<ComposeProject>> {
+    Ok(Json(find_project(&state, id).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateDetailsBody {
+    /// Replaces the description (empty clears it); kept when omitted.
+    #[serde(default)]
+    description: Option<String>,
+    /// Replaces the tags (an empty list clears them); kept when omitted.
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+}
+
+/// Edits what describes a service (description and tags). Needs
+/// `services:update`; neither field affects a deployment.
+async fn update_details(
+    ServiceAccess {
+        principal: user, ..
+    }: ServiceAccess<perm::ServicesUpdate>,
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<UpdateDetailsBody>,
+) -> ApiResult<Json<ComposeProject>> {
+    let description = body
+        .description
+        .as_deref()
+        .map(validate::normalize_service_description)
+        .transpose()
+        .map_err(ApiError::BadRequest)?;
+    let tags = body
+        .tags
+        .as_deref()
+        .map(validate::normalize_service_tags)
+        .transpose()
+        .map_err(ApiError::BadRequest)?;
+    let project = find_project(&state, id).await?;
+    db::compose_projects::update_details(&state.db, id, description.as_deref(), tags.as_deref())
+        .await?;
+    db::audit::record(
+        &state.db,
+        Some(user.id),
+        user.actor_kind(),
+        "update_service_details",
+        Some(&project.slug),
+        serde_json::json!({
+            "project_id": project.id,
+            "description_changed": description.is_some(),
+            "tags": tags,
+        }),
+    )
+    .await
+    .ok();
     Ok(Json(find_project(&state, id).await?))
 }
 
@@ -2642,5 +2707,168 @@ mod tests {
         assert_eq!(status, StatusCode::NO_CONTENT);
         let (_, body) = call(&router, &cookie, Method::GET, &uri, None).await;
         assert!(serde_json::from_str::<Value>(&body).unwrap()["registry_id"].is_null());
+    }
+
+    /// Description and tags are edited with `PATCH`, validated, audited, and
+    /// the list can be filtered by tag; a template install records which
+    /// template it came from.
+    #[tokio::test]
+    async fn services_have_a_description_tags_and_a_template() {
+        let pool = test_support::test_pool().await;
+        let adapter = Arc::new(MockAdapter::new());
+        let state = test_support::app_state(pool.clone(), adapter);
+        let admin = test_support::user(&pool, true).await;
+        let cookie = test_support::session_cookie(&state, admin.id).await;
+        let router = crate::routes::build_router(state.clone());
+        let slug = |p: &str| format!("{p}{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        let tag = slug("t");
+
+        let make = |slug: String| {
+            json!({
+                "name": "Tagged", "slug": slug, "deploy": false,
+                "source": { "kind": "raw", "compose_yaml": "services: {}" },
+            })
+        };
+        let (status, body) = call(
+            &router,
+            &cookie,
+            Method::POST,
+            "/api/compose-projects",
+            Some(make(slug("a"))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let first: Value = serde_json::from_str(&body).unwrap();
+        let first = first["project"]["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["project"]["tags"],
+            json!([])
+        );
+        let (_, body) = call(
+            &router,
+            &cookie,
+            Method::POST,
+            "/api/compose-projects",
+            Some(make(slug("b"))),
+        )
+        .await;
+        let second = serde_json::from_str::<Value>(&body).unwrap()["project"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let uri = format!("/api/compose-projects/{first}");
+        let (status, body) = call(
+            &router,
+            &cookie,
+            Method::PATCH,
+            &uri,
+            Some(json!({ "description": "  Billing API\nowned by team A ", "tags": [tag, "prod", tag] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let updated: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(updated["description"], "Billing API\nowned by team A");
+        assert_eq!(updated["tags"], json!([tag, "prod"]));
+
+        // The other service is untouched; the list filters by tag.
+        let (_, body) = call(
+            &router,
+            &cookie,
+            Method::GET,
+            &format!("/api/compose-projects?tag={tag}"),
+            None,
+        )
+        .await;
+        let listed: Vec<String> = serde_json::from_str::<Vec<Value>>(&body)
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(listed, std::slice::from_ref(&first));
+        let (_, body) = call(&router, &cookie, Method::GET, "/api/compose-projects", None).await;
+        assert!(body.contains(&second));
+
+        // Fields left out are kept; an empty list and text clear them.
+        let (_, body) = call(
+            &router,
+            &cookie,
+            Method::PATCH,
+            &uri,
+            Some(json!({ "description": "" })),
+        )
+        .await;
+        let cleared: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(cleared["description"], "");
+        assert_eq!(cleared["tags"], json!([tag, "prod"]));
+        let (_, body) = call(
+            &router,
+            &cookie,
+            Method::PATCH,
+            &uri,
+            Some(json!({ "tags": [] })),
+        )
+        .await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["tags"],
+            json!([])
+        );
+
+        // Validation: tag shape and count, description length, unknown fields.
+        for bad in [
+            json!({ "tags": ["Upper"] }),
+            json!({ "tags": ["has space"] }),
+            json!({ "tags": [""] }),
+            json!({ "tags": ["x".repeat(33)] }),
+            json!({ "tags": (0..11).map(|i| format!("t{i}")).collect::<Vec<_>>() }),
+            json!({ "description": "x".repeat(501) }),
+            json!({ "description": "bell\u{7}" }),
+        ] {
+            let (status, _) = call(&router, &cookie, Method::PATCH, &uri, Some(bad.clone())).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+        }
+        // Fields that are not editable here are refused, not ignored.
+        let (status, _) = call(
+            &router,
+            &cookie,
+            Method::PATCH,
+            &uri,
+            Some(json!({ "name": "renamed" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let ok_description = "é".repeat(500);
+        let (status, _) = call(
+            &router,
+            &cookie,
+            Method::PATCH,
+            &uri,
+            Some(json!({ "description": ok_description })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _) = call(
+            &router,
+            &cookie,
+            Method::PATCH,
+            &format!("/api/compose-projects/{}", uuid::Uuid::new_v4()),
+            Some(json!({ "tags": [] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Editing needs `services:update` on the service.
+        let stranger = test_support::user(&pool, false).await;
+        let stranger_cookie = test_support::session_cookie(&state, stranger.id).await;
+        let (status, _) = call(
+            &router,
+            &stranger_cookie,
+            Method::PATCH,
+            &uri,
+            Some(json!({ "tags": [] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 }

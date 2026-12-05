@@ -1,0 +1,14 @@
+services:
+  memos:
+    image: neosmemo/memos:26.11
+    restart: unless-stopped
+    volumes:
+      - memos_data:/var/opt/memos
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:5230/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+volumes:
+  memos_data:

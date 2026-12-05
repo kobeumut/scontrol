@@ -1,0 +1,6 @@
+id = "memos"
+name = "Memos"
+description = "Self-hosted note-taking and micro-blogging (SQLite). The first account you register becomes the host, so bind the domain and sign up right away."
+category = "productivity"
+compose = "memos.yml"
+suggested_domain = { service = "memos", port = 5230 }

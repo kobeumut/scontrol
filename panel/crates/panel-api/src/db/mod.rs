@@ -6,6 +6,7 @@ pub mod compose_projects;
 pub mod cron;
 pub mod database_services;
 pub mod databases;
+pub mod deploy_tokens;
 pub mod firewall;
 pub mod github_apps;
 pub mod metrics;

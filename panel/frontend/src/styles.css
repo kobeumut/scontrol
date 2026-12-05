@@ -137,3 +137,9 @@ table.services-overview td { padding-top:12px; padding-bottom:12px; } .env-conte
   .env-contents table.stack-narrow tr { background:var(--paper); }
 }
 .inline-form>label:not(.check){flex:1 1 170px;min-width:0}
+
+/* Service description and tags, deploy tokens. */
+.pre-wrap { white-space:pre-wrap; overflow-wrap:anywhere; }
+.row-note { margin-top:3px; }.row-note + .chips { margin-top:6px; }
+.snippet { margin:0; padding:10px 12px; background:#121714; color:#d9e2d3; font:12px/1.5 'DM Mono',monospace; white-space:pre-wrap; word-break:break-all; overflow:auto; }
+td.actions .link:disabled { cursor:not-allowed; }

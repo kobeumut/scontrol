@@ -8,6 +8,7 @@ pub mod compose_projects;
 pub mod cron;
 pub mod database_services;
 pub mod databases;
+pub mod deploy_tokens;
 pub mod domain_options;
 pub mod firewall;
 pub mod github_apps;
@@ -43,6 +44,7 @@ pub fn build_router(state: AppState) -> Router {
         .nest("/api/cron", cron::router())
         .nest("/api/projects", projects::router())
         .nest("/api/compose-projects", compose_projects::router())
+        .nest("/api/deploy-tokens", deploy_tokens::router())
         .nest("/api/scheduled-jobs", scheduled_jobs::preview_router())
         .nest("/api/observability", observability::router())
         .nest("/api/metrics", metrics::router())

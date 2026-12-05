@@ -39,7 +39,10 @@ const reserveMb = Number(option('--reserve-mb', 500));
 const requested = args.filter((a, i) => !a.startsWith('--') && args[i - 1] !== '--reserve-mb');
 // Rough disk a template needs for images and first-start data, in MB. An
 // installation pulls every image, also one that is already local.
-const DISK_MB = { wordpress: 1500, ghost: 1700, directus: 1200, 'uptime-kuma': 600, plausible: 1700 };
+const DISK_MB = {
+  wordpress: 1500, ghost: 1700, directus: 1200, 'uptime-kuma': 600, plausible: 1700,
+  n8n: 1500, gitea: 900, memos: 300, adminer: 300, vaultwarden: 400,
+};
 
 const log = (message) => console.log(`[real-docker] ${message}`);
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
@@ -370,6 +373,70 @@ const CHECKS = {
   },
 };
 
+const parseJson = (text) => JSON.parse(text);
+
+Object.assign(CHECKS, {
+  n8n: {
+    service: 'n8n', port: 5678,
+    async prove(url) {
+      await until('n8n to answer', 300_000, async () => (await get(`${url}/healthz`)).status === 200);
+      // Readiness is 200 only once the database is reachable and migrated.
+      const ready = await until('n8n readiness (database)', 300_000, async () => {
+        const page = await get(`${url}/healthz/readiness`);
+        return page.status === 200 ? page : null;
+      });
+      const settings = await get(`${url}/rest/settings`);
+      if (settings.status !== 200) throw new Error(`n8n /rest/settings returned ${settings.status}`);
+      return `/healthz 200, /healthz/readiness 200 ${ready.text.trim()}, /rest/settings 200`;
+    },
+  },
+  gitea: {
+    service: 'gitea', port: 3000,
+    async prove(url) {
+      const health = await until('Gitea health', 300_000, async () => {
+        const page = await get(`${url}/api/healthz`);
+        return page.status === 200 ? page : null;
+      });
+      // Searching repositories reads the database.
+      const search = await get(`${url}/api/v1/repos/search`);
+      if (search.status !== 200 || parseJson(search.text).ok !== true) throw new Error(`Gitea repository search returned ${search.status}`);
+      const login = await get(`${url}/user/login`);
+      if (login.status !== 200) throw new Error(`Gitea /user/login returned ${login.status}`);
+      return `/api/healthz 200 ${health.text.replace(/\s+/g, ' ').trim()}, repository search 200, login page 200 <title>${title(login.text)}</title>`;
+    },
+  },
+  memos: {
+    service: 'memos', port: 5230,
+    async prove(url) {
+      await until('Memos health', 180_000, async () => (await get(`${url}/healthz`)).status === 200);
+      const front = await get(`${url}/`);
+      if (front.status !== 200) throw new Error(`Memos front page returned ${front.status}`);
+      return `/healthz 200, front page 200 <title>${title(front.text)}</title>`;
+    },
+  },
+  adminer: {
+    service: 'adminer', port: 8080,
+    async prove(url) {
+      const page = await until('Adminer', 120_000, async () => {
+        const first = await get(`${url}/`);
+        return first.status === 200 && /Adminer/.test(first.text) ? first : null;
+      });
+      return `/ 200 <title>${title(page.text)}</title>`;
+    },
+  },
+  vaultwarden: {
+    service: 'vaultwarden', port: 80,
+    async prove(url) {
+      await until('Vaultwarden to answer', 180_000, async () => (await get(`${url}/alive`)).status === 200);
+      const config = await get(`${url}/api/config`);
+      if (config.status !== 200) throw new Error(`Vaultwarden /api/config returned ${config.status}`);
+      const front = await get(`${url}/`);
+      if (front.status !== 200) throw new Error(`Vaultwarden front page returned ${front.status}`);
+      return `/alive 200, /api/config 200 (${parseJson(config.text).version ?? 'no version'}), web vault 200 <title>${title(front.text)}</title>`;
+    },
+  },
+});
+
 async function runTemplate(templateId, environmentId) {
   const check = CHECKS[templateId];
   if (!check) throw new Error(`no smoke check for template ${templateId}`);
@@ -401,6 +468,16 @@ async function runTemplate(templateId, environmentId) {
 
   let proof = await check.prove(await appUrl(projectId, check.service, check.port));
   log(`${templateId}: ${proof}`);
+  // The panel shows each container's health: a health check that never
+  // passes would make a working template look broken.
+  const healthy = await until('every health check to pass', 240_000, async () => {
+    const now = await services(projectId);
+    return now.every((s) => s.state === 'running' && (s.health === '' || s.health === 'healthy')) ? now : null;
+  }, 3000).catch(async (error) => {
+    const now = await services(projectId);
+    throw new Error(`${error.message}: ${now.map((s) => `${s.name}=${s.state}/${s.health || 'no check'}`).join(', ')}`);
+  });
+  log(`${templateId}: health checks pass (${healthy.map((s) => `${s.name}=${s.health || 'no check'}`).join(', ')})`);
 
   const logs = (await api('GET', `/api/compose-projects/${projectId}/logs?tail=20`)).json.logs;
   if (!String(logs).includes(`${check.service}-1`)) throw new Error('container logs do not name the service');
