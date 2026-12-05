@@ -1,4 +1,4 @@
-use crate::auth::AuthUser;
+use crate::auth::HostUser;
 use crate::db;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -61,7 +61,7 @@ async fn site_account(state: &AppState, site_id: Uuid) -> ApiResult<String> {
 }
 
 async fn list_for_site(
-    AuthUser(user): AuthUser,
+    HostUser(user): HostUser,
     State(state): State<AppState>,
     Path(site_id): Path<Uuid>,
 ) -> ApiResult<Json<Vec<CronJob>>> {
@@ -76,7 +76,7 @@ struct CreateCronBody {
 }
 
 async fn create(
-    AuthUser(user): AuthUser,
+    HostUser(user): HostUser,
     State(state): State<AppState>,
     Path(site_id): Path<Uuid>,
     Json(body): Json<CreateCronBody>,
@@ -111,7 +111,7 @@ struct SetEnabledBody {
 }
 
 async fn set_enabled(
-    AuthUser(user): AuthUser,
+    HostUser(user): HostUser,
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
     Json(body): Json<SetEnabledBody>,
@@ -137,7 +137,7 @@ async fn set_enabled(
 }
 
 async fn remove(
-    AuthUser(user): AuthUser,
+    HostUser(user): HostUser,
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<serde_json::Value>> {

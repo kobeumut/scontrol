@@ -466,7 +466,18 @@ async fn execute(
             rollback,
             // A preview runs under its settings' limits; any other service
             // under its own vertical-scaling limits, if it has any.
-            resource_limits: preview.as_ref().map(|p| p.limits).or(project_limits),
+            // A preview never runs with more than its row reserved when it
+            // was created (what its server and its owner's quota count).
+            resource_limits: preview
+                .as_ref()
+                .map(|p| match project_limits {
+                    Some(reserved) => panel_core::previews::ResourceLimits {
+                        memory_mb: p.limits.memory_mb.min(reserved.memory_mb),
+                        cpu_millis: p.limits.cpu_millis.min(reserved.cpu_millis),
+                    },
+                    None => p.limits,
+                })
+                .or(project_limits),
             ephemeral: preview.is_some(),
             shared_network,
         })

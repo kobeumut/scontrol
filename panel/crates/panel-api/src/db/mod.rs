@@ -1,7 +1,9 @@
+pub mod accounts;
 pub mod api_keys;
 pub mod audit;
 pub mod backup_schedules;
 pub mod backups;
+pub mod billing;
 pub mod compose_projects;
 pub mod cron;
 pub mod database_services;
@@ -12,6 +14,8 @@ pub mod github_apps;
 pub mod metrics;
 pub mod notifications;
 pub mod observability;
+pub mod plans;
+pub mod pools;
 pub mod previews;
 pub mod projects;
 pub mod rbac;

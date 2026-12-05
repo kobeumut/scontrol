@@ -109,6 +109,17 @@ async fn login(
         }
     }
 
+    // Checked after the password and the code, so it tells nothing to
+    // someone who does not hold them.
+    let suspended = crate::db::accounts::load(&state.db, user.id)
+        .await?
+        .is_none_or(|account| account.suspended);
+    if suspended && !user.is_admin {
+        return Err(ApiError::Core(
+            panel_core::error::CoreError::PermissionDenied("this account is suspended".into()),
+        ));
+    }
+
     let (token, token_hash) = session::generate_token();
     let expires_at = chrono::Utc::now() + session::session_ttl(state.session_ttl_hours);
     users::create_session(&state.db, user.id, &token_hash, expires_at).await?;

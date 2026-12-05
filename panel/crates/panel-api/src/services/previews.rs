@@ -547,6 +547,13 @@ pub async fn deploy_options(
     }))
 }
 
+/// Memory a preview reserves on its server and in its owner's quota: its
+/// limit rounded up to whole resource units (a 64 MiB preview holds one).
+fn reserved_memory_mb(limits: &ResourceLimits) -> i32 {
+    let units = panel_core::resources::memory_units(limits.memory_mb).max(1);
+    i32::try_from(units * panel_core::resources::RESOURCE_UNIT_MB).unwrap_or(i32::MAX)
+}
+
 pub fn limits_of(settings: &SettingsRow) -> ResourceLimits {
     ResourceLimits {
         memory_mb: u32::try_from(settings.memory_mb).unwrap_or(512),
@@ -629,6 +636,8 @@ pub async fn handle_event(
                     service_name: &settings.service_name,
                     container_port: settings.container_port,
                     https: settings.https,
+                    memory_mb: reserved_memory_mb(&limits_of(&settings)),
+                    cpu_millis: i32::try_from(limits_of(&settings).cpu_millis).unwrap_or(500),
                 },
             )
             .await

@@ -18,6 +18,7 @@ use crate::auth::{perm, Authenticated, ServiceAccess};
 use crate::db;
 use crate::db::projects::EnvScope;
 use crate::error::{ApiError, ApiResult};
+use crate::services::allocation;
 use crate::services::env_layers::{self, ServiceVariables, VariableInput};
 use crate::state::AppState;
 use axum::extract::{Path, Query, State};
@@ -246,6 +247,16 @@ pub(crate) struct CreateProjectBody {
     /// of this host.
     #[serde(default)]
     auto_place: bool,
+    /// Place the service on the server with the most free capacity in this
+    /// pool (one of `GET /api/pools/available`).
+    #[serde(default)]
+    pool_id: Option<Uuid>,
+    /// Memory to reserve, in MiB: a multiple of 128 (one resource unit),
+    /// with the CPU share that goes with it. An account with a plan gets
+    /// the default number of units when this is omitted; it counts against
+    /// the plan's unit quota and is billed per unit and hour.
+    #[serde(default)]
+    memory_mb: Option<u32>,
     /// Write-only values of the service layer; stored sealed, never returned.
     #[serde(default)]
     #[schema(value_type = Vec<Vec<String>>, example = json!([["KEY", "value"]]))]
@@ -295,7 +306,7 @@ pub(crate) struct CreatedProject {
         (status = 202, description = "Created; first deployment queued", body = CreatedProject),
         (status = 400, description = "Invalid input"),
         (status = 403, description = "A required permission is missing"),
-        (status = 409, description = "Slug taken, or no server can take the service"),
+        (status = 409, description = "Slug taken, no server (of the account's pools) can take the service, or the plan's quota or the credit limit is reached"),
     ),
     security(("session" = []), ("api_key" = []))
 )]
@@ -336,7 +347,22 @@ pub(crate) async fn create(
         }
         None => None,
     };
-    let server_id = place(&state, body.server_id, body.auto_place, &body.source).await?;
+    if body.registry_id.is_some() || body.github_app.is_some() {
+        require_platform_credentials(&user)?;
+    }
+    let account = allocation::paying_account(&state.db, body.environment_id, user.id).await?;
+    let placed = allocation::plan(
+        &state.db,
+        &account,
+        &body.source,
+        allocation::Wish {
+            server_id: body.server_id,
+            pool_id: body.pool_id,
+            auto_place: body.auto_place,
+            memory_mb: body.memory_mb,
+        },
+    )
+    .await?;
     if let Some(registry_id) = body.registry_id {
         if db::registries::find(&state.db, registry_id)
             .await?
@@ -348,7 +374,9 @@ pub(crate) async fn create(
     if let Some(link) = &body.github_app {
         check_github_app_link(&state, &body.source, link).await?;
     }
-    let project = db::compose_projects::create(
+    // One insert carries the server and the reservation, so the quota,
+    // pool and capacity rules judge the row as it will be.
+    let project = db::compose_projects::create_allocated(
         &state.db,
         Uuid::new_v4(),
         &body.name,
@@ -356,21 +384,10 @@ pub(crate) async fn create(
         user.id,
         body.environment_id,
         &body.source,
+        &placed,
     )
     .await
     .map_err(|e| conflict_on_unique(e, "a project with this slug already exists"))?;
-    if server_id != db::servers::LOCAL_SERVER_ID {
-        if let Err(error) = db::servers::place_service(&state.db, project.id, server_id).await {
-            db::compose_projects::delete(&state.db, project.id)
-                .await
-                .ok();
-            return Err(error.into());
-        }
-    }
-    let project = ComposeProject {
-        server_id,
-        ..project
-    };
 
     // The row exists first so the slug is reserved before the agent writes
     // anything under it; if a step fails, the row is rolled back.
@@ -449,44 +466,6 @@ pub(crate) async fn create(
             deployment,
         }),
     ))
-}
-
-/// The server a new service goes on: the requested one if it can take it;
-/// with `auto`, the least loaded eligible server; otherwise this host, or
-/// the least loaded eligible server when this host is draining or full.
-/// Never a remote server the request did not ask for while this host can
-/// take the service, so adding a server changes nothing for existing
-/// clients.
-pub(crate) async fn place(
-    state: &AppState,
-    requested: Option<Uuid>,
-    auto: bool,
-    source: &ComposeSource,
-) -> ApiResult<Uuid> {
-    use crate::services::placement::{choose, ineligible_reason};
-    // A static site runs no container, only files and a host Nginx vhost.
-    let needs_docker = !matches!(source, ComposeSource::Static(_));
-    if let Some(id) = requested {
-        let server = db::servers::find(&state.db, id)
-            .await?
-            .ok_or_else(|| ApiError::BadRequest("server not found".into()))?;
-        return match ineligible_reason(&server, needs_docker) {
-            Some(reason) => Err(ApiError::Conflict(reason)),
-            None => Ok(server.id),
-        };
-    }
-    let servers = db::servers::list(&state.db).await?;
-    if !auto {
-        let local = servers
-            .iter()
-            .find(|s| s.id == db::servers::LOCAL_SERVER_ID);
-        if local.is_some_and(|l| ineligible_reason(l, needs_docker).is_none()) {
-            return Ok(db::servers::LOCAL_SERVER_ID);
-        }
-    }
-    choose(&servers, needs_docker)
-        .map(|server| server.id)
-        .ok_or_else(|| ApiError::Conflict("no server can take this service".into()))
 }
 
 #[derive(Deserialize, Default, utoipa::ToSchema)]
@@ -1459,6 +1438,22 @@ async fn check_github_app_link(
     Ok(())
 }
 
+/// Registries and GitHub Apps are credentials of the platform, shared by
+/// everything an admin runs. An account under the reseller model (a
+/// reseller, its customers, plan holders) must not pull or clone with
+/// them: it brings its own deploy key, HTTPS token, or public image.
+fn require_platform_credentials(principal: &crate::auth::Principal) -> ApiResult<()> {
+    if principal.account.is_managed() {
+        return Err(ApiError::Core(
+            panel_core::error::CoreError::PermissionDenied(
+                "the platform's registries and GitHub Apps are not available to this account"
+                    .into(),
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Links a GitHub App installation. Deployments then mint a short-lived,
 /// repository-scoped token instead of using a stored one.
 async fn link_github_app(
@@ -1469,6 +1464,7 @@ async fn link_github_app(
     Path(id): Path<Uuid>,
     Json(link): Json<GitHubAppLinkBody>,
 ) -> ApiResult<Json<GitAccess>> {
+    require_platform_credentials(&user)?;
     let project = find_project(&state, id).await?;
     check_github_app_link(&state, &project.source, &link).await?;
     db::compose_projects::set_github_app(
@@ -1724,6 +1720,9 @@ async fn set_project_registry(
     Path(id): Path<Uuid>,
     Json(body): Json<ProjectRegistry>,
 ) -> ApiResult<Json<ProjectRegistry>> {
+    if body.registry_id.is_some() {
+        require_platform_credentials(&user)?;
+    }
     let project = find_project(&state, id).await?;
     if let Some(registry_id) = body.registry_id {
         if db::registries::find(&state.db, registry_id)

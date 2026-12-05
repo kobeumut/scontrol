@@ -1,6 +1,8 @@
 pub mod agent_pool;
+pub mod allocation;
 pub mod backup_schedules;
 pub mod backups;
+pub mod billing;
 pub mod database_services;
 pub mod deploy_queue;
 pub mod env_layers;

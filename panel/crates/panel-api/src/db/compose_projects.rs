@@ -128,6 +128,26 @@ pub struct ClaimedDeployment {
     pub rollback_of: Option<Uuid>,
 }
 
+/// Where a new service runs and what it reserves there. The default is
+/// this host with no limit, as before pools and units.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Allocation {
+    pub server_id: Uuid,
+    /// Memory limit in MiB, a whole number of resource units.
+    pub memory_mb: Option<u32>,
+    pub cpu_millis: Option<u32>,
+}
+
+impl Default for Allocation {
+    fn default() -> Self {
+        Self {
+            server_id: super::servers::LOCAL_SERVER_ID,
+            memory_mb: None,
+            cpu_millis: None,
+        }
+    }
+}
+
 pub async fn create(
     pool: &PgPool,
     id: Uuid,
@@ -136,6 +156,33 @@ pub async fn create(
     owner_user_id: Uuid,
     environment_id: Option<Uuid>,
     source: &ComposeSource,
+) -> anyhow::Result<ComposeProject> {
+    create_allocated(
+        pool,
+        id,
+        name,
+        slug,
+        owner_user_id,
+        environment_id,
+        source,
+        &Allocation::default(),
+    )
+    .await
+}
+
+/// Creates the service on its server with its reservation in one insert, so
+/// the quota, pool and capacity rules (migration 0026) judge the row as it
+/// will be.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_allocated(
+    pool: &PgPool,
+    id: Uuid,
+    name: &str,
+    slug: &str,
+    owner_user_id: Uuid,
+    environment_id: Option<Uuid>,
+    source: &ComposeSource,
+    allocation: &Allocation,
 ) -> anyhow::Result<ComposeProject> {
     let environment_id = match environment_id {
         Some(id) => id,
@@ -150,12 +197,14 @@ pub async fn create(
         owner_user_id,
         environment_id,
         source,
+        allocation,
     )
     .await?;
     tx.commit().await?;
     Ok(project)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn create_in(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     id: Uuid,
@@ -164,24 +213,30 @@ pub async fn create_in(
     owner_user_id: Uuid,
     environment_id: Uuid,
     source: &ComposeSource,
+    allocation: &Allocation,
 ) -> anyhow::Result<ComposeProject> {
     let source = serde_json::to_value(source)?;
+    let memory_mb = allocation.memory_mb.map(i32::try_from).transpose()?;
+    let cpu_millis = allocation.cpu_millis.map(i32::try_from).transpose()?;
     // A service created by the panel starts layered: the panel holds its
     // own variables from the first write on.
-    let record = sqlx::query_as!(
-        ProjectRecord,
-        r#"INSERT INTO compose_projects
-               (id, name, slug, owner_user_id, environment_id, env_layered, source)
-           VALUES ($1, $2, $3, $4, $5, TRUE, $6)
+    let record: ProjectRecord = sqlx::query_as(
+        "INSERT INTO compose_projects
+               (id, name, slug, owner_user_id, environment_id, env_layered, source,
+                server_id, memory_mb, cpu_millis)
+           VALUES ($1, $2, $3, $4, $5, TRUE, $6, $7, $8, $9)
            RETURNING id, name, slug, owner_user_id, environment_id, env_layered, server_id, source,
-                     description, tags, template_id, memory_mb, cpu_millis, status, created_at, updated_at"#,
-        id,
-        name,
-        slug,
-        owner_user_id,
-        environment_id,
-        source,
+                     description, tags, template_id, memory_mb, cpu_millis, status, created_at, updated_at",
     )
+    .bind(id)
+    .bind(name)
+    .bind(slug)
+    .bind(owner_user_id)
+    .bind(environment_id)
+    .bind(source)
+    .bind(allocation.server_id)
+    .bind(memory_mb)
+    .bind(cpu_millis)
     .fetch_one(&mut **tx)
     .await?;
     record.into_project()

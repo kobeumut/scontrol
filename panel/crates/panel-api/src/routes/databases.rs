@@ -1,4 +1,4 @@
-use crate::auth::AuthUser;
+use crate::auth::HostUser;
 use crate::db;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -43,7 +43,7 @@ fn generate_password() -> String {
 }
 
 async fn create_database(
-    AuthUser(user): AuthUser,
+    HostUser(user): HostUser,
     State(state): State<AppState>,
     Json(body): Json<CreateDatabaseBody>,
 ) -> ApiResult<Json<CreateDatabaseResponse>> {
@@ -100,7 +100,7 @@ async fn create_database(
 }
 
 async fn list_for_site(
-    AuthUser(user): AuthUser,
+    HostUser(user): HostUser,
     State(state): State<AppState>,
     Path(site_id): Path<Uuid>,
 ) -> ApiResult<Json<Vec<DatabaseInfo>>> {
@@ -116,7 +116,7 @@ async fn list_for_site(
 }
 
 async fn delete_database(
-    AuthUser(user): AuthUser,
+    HostUser(user): HostUser,
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<serde_json::Value>> {

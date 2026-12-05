@@ -316,6 +316,10 @@ pub struct NewPreview<'a> {
     pub service_name: &'a str,
     pub container_port: i32,
     pub https: bool,
+    /// What the preview reserves: its limits, memory rounded up to whole
+    /// resource units.
+    pub memory_mb: i32,
+    pub cpu_millis: i32,
 }
 
 /// Inserts the preview project (inheriting the parent's owner,
@@ -328,9 +332,10 @@ pub async fn insert_preview(
 ) -> sqlx::Result<bool> {
     sqlx::query(
         "INSERT INTO compose_projects (id, name, slug, owner_user_id, environment_id, \
-             env_layered, source, github_app_id, github_installation_id, registry_id, server_id) \
+             env_layered, source, github_app_id, github_installation_id, registry_id, server_id, \
+             memory_mb, cpu_millis) \
          SELECT $1, $2, $3, owner_user_id, environment_id, env_layered, $4, github_app_id, \
-             github_installation_id, registry_id, server_id \
+             github_installation_id, registry_id, server_id, $6, $7 \
          FROM compose_projects WHERE id = $5",
     )
     .bind(new.preview_project_id)
@@ -338,6 +343,8 @@ pub async fn insert_preview(
     .bind(new.slug)
     .bind(new.source)
     .bind(new.parent_project_id)
+    .bind(new.memory_mb)
+    .bind(new.cpu_millis)
     .execute(&mut **tx)
     .await?;
     let domain = sqlx::query(

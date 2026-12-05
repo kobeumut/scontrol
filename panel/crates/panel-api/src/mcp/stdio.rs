@@ -25,12 +25,14 @@ pub async fn run(state: AppState) -> anyhow::Result<()> {
     }
     .ok_or_else(|| anyhow::anyhow!("no admin user found; run `panel-cli user create --admin` first"))?;
 
+    let account = crate::db::accounts::load(&state.db, user.id)
+        .await?
+        .filter(|account| !account.suspended || user.is_admin)
+        .ok_or_else(|| anyhow::anyhow!("the MCP actor's account is suspended"))?;
     let authority = panel_core::rbac::Authority {
-        user: if user.is_admin {
-            panel_core::rbac::GrantSet::superuser()
-        } else {
-            panel_core::rbac::GrantSet::new(crate::db::rbac::user_grants(&state.db, user.id).await?)
-        },
+        user: crate::auth::user_grants(&state, &user, &account)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?,
         key: None,
     };
     let identity = McpIdentity {
@@ -38,6 +40,7 @@ pub async fn run(state: AppState) -> anyhow::Result<()> {
         is_admin: user.is_admin,
         authority,
         api_key_id: None,
+        managed: account.is_managed(),
     };
 
     let stdin = tokio::io::stdin();

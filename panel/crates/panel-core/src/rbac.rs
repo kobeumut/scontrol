@@ -32,10 +32,14 @@ pub enum Permission {
     ServersManage,
     AccessManage,
     SystemAdmin,
+    CustomersManage,
+    PlansManage,
+    BillingRead,
+    PoolsManage,
 }
 
 impl Permission {
-    pub const ALL: [Permission; 17] = [
+    pub const ALL: [Permission; 21] = [
         Permission::ProjectsRead,
         Permission::ProjectsCreate,
         Permission::ProjectsUpdate,
@@ -53,6 +57,10 @@ impl Permission {
         Permission::ServersManage,
         Permission::AccessManage,
         Permission::SystemAdmin,
+        Permission::CustomersManage,
+        Permission::PlansManage,
+        Permission::BillingRead,
+        Permission::PoolsManage,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -74,6 +82,10 @@ impl Permission {
             Permission::ServersManage => "servers:manage",
             Permission::AccessManage => "access:manage",
             Permission::SystemAdmin => "system:admin",
+            Permission::CustomersManage => "customers:manage",
+            Permission::PlansManage => "plans:manage",
+            Permission::BillingRead => "billing:read",
+            Permission::PoolsManage => "pools:manage",
         }
     }
 
@@ -100,6 +112,14 @@ impl Permission {
             Permission::ServersManage => "Add, rotate, drain, and remove servers",
             Permission::AccessManage => "Manage roles and role bindings",
             Permission::SystemAdmin => "Server-wide settings (registries, backups, alerts, ...)",
+            Permission::CustomersManage => {
+                "Create, suspend, and delete the accounts of one's own customers; assign plans and credit"
+            }
+            Permission::PlansManage => "Define plans: quotas, pools, and retail prices",
+            Permission::BillingRead => "See usage, statements, and prices of one's own account and customers",
+            Permission::PoolsManage => {
+                "Manage server pools, server capacity, reseller pool access, and wholesale prices"
+            }
         }
     }
 
@@ -129,6 +149,20 @@ impl Permission {
     /// (and its 2FA).
     pub fn allowed_for_api_keys(self) -> bool {
         !matches!(self, Permission::AccessManage | Permission::SystemAdmin)
+    }
+
+    /// Whether a member of a reseller's tenant may hold this permission at
+    /// global scope. These act only inside the caller's own tenant (every
+    /// endpoint behind them filters by it); the other global permissions
+    /// reach servers, roles, and settings shared by all tenants.
+    pub fn is_tenant_safe(self) -> bool {
+        matches!(
+            self,
+            Permission::ProjectsCreate
+                | Permission::CustomersManage
+                | Permission::PlansManage
+                | Permission::BillingRead
+        )
     }
 }
 
@@ -272,6 +306,82 @@ impl GrantSet {
     }
 }
 
+/// Narrows the grants of a member of a reseller's tenant to that tenant, so
+/// no role binding, however broad, reaches another tenant's data:
+///
+/// - a global grant of a scopable permission becomes one grant per project
+///   of the tenant;
+/// - a project or environment grant survives only inside the tenant;
+/// - a global-only permission survives only when it is
+///   [`Permission::is_tenant_safe`].
+///
+/// `tenant_projects` are the projects owned by the tenant's accounts.
+pub fn confine_to_tenant(grants: Vec<Grant>, tenant_projects: &[Uuid]) -> Vec<Grant> {
+    let mut confined = Vec::with_capacity(grants.len());
+    for grant in grants {
+        match grant.scope {
+            Scope::Global if grant.permission.is_scopable() => {
+                confined.extend(tenant_projects.iter().map(|project_id| Grant {
+                    permission: grant.permission,
+                    scope: Scope::Project {
+                        project_id: *project_id,
+                    },
+                }));
+            }
+            Scope::Global => {
+                if grant.permission.is_tenant_safe() {
+                    confined.push(grant);
+                }
+            }
+            Scope::Project { project_id } | Scope::Environment { project_id, .. } => {
+                if tenant_projects.contains(&project_id) {
+                    confined.push(grant);
+                }
+            }
+        }
+    }
+    confined
+}
+
+/// What the owner of a project holds on it without any binding.
+pub const PROJECT_OWNER_PERMISSIONS: &[Permission] = &[
+    Permission::ServicesTerminal,
+    Permission::TemplatesInstall,
+    Permission::ProjectsRead,
+    Permission::ProjectsUpdate,
+    Permission::ProjectsDelete,
+    Permission::ServicesRead,
+    Permission::ServicesCreate,
+    Permission::ServicesUpdate,
+    Permission::ServicesDelete,
+    Permission::ServicesDeploy,
+    Permission::VariablesRead,
+    Permission::VariablesUpdate,
+];
+
+/// What a reseller holds on its customers' projects: enough to see what is
+/// billed, stop it, and remove it, but not to read variables, open a shell,
+/// or change what runs.
+pub const RESELLER_PROJECT_PERMISSIONS: &[Permission] = &[
+    Permission::ProjectsRead,
+    Permission::ProjectsDelete,
+    Permission::ServicesRead,
+    Permission::ServicesDelete,
+    Permission::ServicesDeploy,
+];
+
+/// Global permissions a reseller account holds by being one.
+pub const RESELLER_PERMISSIONS: &[Permission] = &[
+    Permission::ProjectsCreate,
+    Permission::CustomersManage,
+    Permission::PlansManage,
+    Permission::BillingRead,
+];
+
+/// Global permissions a customer with a plan (or of a reseller) holds.
+pub const CUSTOMER_PERMISSIONS: &[Permission] =
+    &[Permission::ProjectsCreate, Permission::BillingRead];
+
 /// The authority behind one request: the user's grants, narrowed by an API
 /// key's own grants when the request carries one. A key never exceeds its
 /// owner, and removing the owner's role disables the key's matching scopes
@@ -313,6 +423,20 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
         name: "admin",
         description: "Every permission. Bind globally for a full administrator.",
         permissions: &Permission::ALL,
+    },
+    BuiltinRole {
+        name: "reseller-staff",
+        description: "Manage a reseller's customers, plans, and billing (bind globally; it acts only inside the holder's own tenant)",
+        permissions: &[
+            Permission::CustomersManage,
+            Permission::PlansManage,
+            Permission::BillingRead,
+        ],
+    },
+    BuiltinRole {
+        name: "billing-viewer",
+        description: "See usage and statements (bind globally)",
+        permissions: &[Permission::BillingRead],
     },
     BuiltinRole {
         name: "project-admin",
@@ -573,13 +697,101 @@ mod tests {
     fn builtin_roles_have_valid_names_and_scopable_permissions() {
         for role in BUILTIN_ROLES {
             assert!(is_valid_role_name(role.name), "{}", role.name);
-            if role.name != "admin" {
+            if !["admin", "reseller-staff", "billing-viewer"].contains(&role.name) {
                 assert!(role.permissions.iter().all(|p| p.is_scopable()));
             }
         }
         assert!(!is_valid_role_name("Admin"));
         assert!(!is_valid_role_name("-x"));
         assert!(!is_valid_role_name("a"));
+    }
+
+    #[test]
+    fn tenant_confinement_drops_everything_outside_the_tenant() {
+        let (mine, other, environment) = ids();
+        let grant = |permission, scope| Grant { permission, scope };
+        let confined = confine_to_tenant(
+            vec![
+                grant(Permission::ServicesRead, Scope::Global),
+                grant(Permission::ServersRead, Scope::Global),
+                grant(Permission::ServersManage, Scope::Global),
+                grant(Permission::AccessManage, Scope::Global),
+                grant(Permission::SystemAdmin, Scope::Global),
+                grant(Permission::PoolsManage, Scope::Global),
+                grant(Permission::CustomersManage, Scope::Global),
+                grant(
+                    Permission::ServicesDeploy,
+                    Scope::Project { project_id: other },
+                ),
+                grant(
+                    Permission::VariablesRead,
+                    Scope::Environment {
+                        project_id: other,
+                        environment_id: environment,
+                    },
+                ),
+                grant(
+                    Permission::ServicesDeploy,
+                    Scope::Project { project_id: mine },
+                ),
+            ],
+            &[mine],
+        );
+        let set = GrantSet::new(confined);
+        assert!(set.allows(Permission::ServicesRead, Target::Project(mine)));
+        assert!(set.allows(Permission::ServicesDeploy, Target::Project(mine)));
+        assert!(set.allows(Permission::CustomersManage, Target::Global));
+        // Nothing reaches the other tenant's project, by any route. (The
+        // tenant-safe global permissions are only ever checked globally.)
+        for permission in Permission::ALL.into_iter().filter(|p| !p.is_tenant_safe()) {
+            assert!(
+                !set.allows(permission, Target::Project(other)),
+                "{permission}"
+            );
+            assert!(!set.allows_within(permission, other), "{permission}");
+            assert!(
+                !set.allows(
+                    permission,
+                    Target::Environment {
+                        project: other,
+                        environment
+                    }
+                ),
+                "{permission}"
+            );
+        }
+        // No global reach over scopable permissions, servers, roles or settings.
+        for permission in [
+            Permission::ServicesRead,
+            Permission::ServersRead,
+            Permission::ServersManage,
+            Permission::AccessManage,
+            Permission::SystemAdmin,
+            Permission::PoolsManage,
+        ] {
+            assert!(!set.allows(permission, Target::Global), "{permission}");
+        }
+        // A tenant without projects gets nothing from a global grant.
+        assert!(
+            confine_to_tenant(vec![grant(Permission::ServicesRead, Scope::Global)], &[]).is_empty()
+        );
+    }
+
+    #[test]
+    fn implicit_account_permissions_stay_inside_the_tenant() {
+        for permission in RESELLER_PERMISSIONS.iter().chain(CUSTOMER_PERMISSIONS) {
+            assert!(permission.is_tenant_safe(), "{permission}");
+            assert!(!permission.is_scopable(), "{permission}");
+        }
+        for permission in PROJECT_OWNER_PERMISSIONS
+            .iter()
+            .chain(RESELLER_PROJECT_PERMISSIONS)
+        {
+            assert!(permission.is_scopable(), "{permission}");
+        }
+        // A reseller never reads a customer's variables or opens a shell.
+        assert!(!RESELLER_PROJECT_PERMISSIONS.contains(&Permission::VariablesRead));
+        assert!(!RESELLER_PROJECT_PERMISSIONS.contains(&Permission::ServicesTerminal));
     }
 
     #[test]

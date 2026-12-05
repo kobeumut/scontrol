@@ -251,12 +251,18 @@ pub async fn call_tool(
     // Sites, databases, and the firewall act as the user's own account,
     // which an API key does not stand for; keys reach the Compose tools,
     // checked against their grants.
-    if identity.api_key_id.is_some()
+    // The same tools are closed to accounts under the reseller model:
+    // they act on the panel's own host, outside pools, quotas and metering.
+    if (identity.api_key_id.is_some() || identity.managed)
         && !name.contains("compose")
         && !ENVIRONMENT_TOOLS.contains(&name)
         && name != "agent_capabilities"
     {
-        return Err(format!("{name} is not available with an API key"));
+        return Err(if identity.api_key_id.is_some() {
+            format!("{name} is not available with an API key")
+        } else {
+            format!("{name} is not available to this account")
+        });
     }
     match name {
         "list_sites" => {

@@ -167,6 +167,12 @@ struct CreateBody {
     server_id: Option<Uuid>,
     #[serde(default)]
     auto_place: bool,
+    /// Place the service in this pool (see `GET /api/pools/available`).
+    #[serde(default)]
+    pool_id: Option<Uuid>,
+    /// Memory to reserve in MiB, a multiple of 128 (one resource unit).
+    #[serde(default)]
+    memory_mb: Option<u32>,
     /// Queue the first deployment right away (default true).
     #[serde(default = "default_true")]
     deploy: bool,
@@ -223,10 +229,22 @@ async fn create(
         user.require(Permission::ServicesDeploy, target)?;
     }
     let source = ComposeSource::Database(Box::new(spec));
-    let server_id =
-        crate::routes::compose_projects::place(&state, body.server_id, body.auto_place, &source)
+    let account =
+        crate::services::allocation::paying_account(&state.db, body.environment_id, user.id)
             .await?;
-    let project = db::compose_projects::create(
+    let placed = crate::services::allocation::plan(
+        &state.db,
+        &account,
+        &source,
+        crate::services::allocation::Wish {
+            server_id: body.server_id,
+            pool_id: body.pool_id,
+            auto_place: body.auto_place,
+            memory_mb: body.memory_mb,
+        },
+    )
+    .await?;
+    let project = db::compose_projects::create_allocated(
         &state.db,
         Uuid::new_v4(),
         body.name.trim(),
@@ -234,6 +252,7 @@ async fn create(
         user.id,
         body.environment_id,
         &source,
+        &placed,
     )
     .await
     .map_err(|e| {
@@ -248,14 +267,6 @@ async fn create(
         }
     })?;
 
-    if server_id != db::servers::LOCAL_SERVER_ID {
-        if let Err(error) = db::servers::place_service(&state.db, project.id, server_id).await {
-            db::compose_projects::delete(&state.db, project.id)
-                .await
-                .ok();
-            return Err(error.into());
-        }
-    }
     let generated = credentials::generate(body.engine);
     let sealed = credentials::seal(&state.secret_box, project.id, &generated);
     drop(generated);

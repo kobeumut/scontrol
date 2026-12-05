@@ -20,6 +20,9 @@ pub struct McpIdentity {
     pub authority: Authority,
     /// Set when the request came with an API key.
     pub api_key_id: Option<Uuid>,
+    /// The account is under the reseller model (a reseller, a reseller's
+    /// customer, or a plan holder): it reaches only the project tools.
+    pub managed: bool,
 }
 
 impl McpIdentity {
@@ -30,6 +33,7 @@ impl McpIdentity {
             is_admin: principal.is_admin && principal.api_key_id.is_none(),
             authority: principal.authority.clone(),
             api_key_id: principal.api_key_id,
+            managed: principal.account.is_managed(),
         }
     }
 }

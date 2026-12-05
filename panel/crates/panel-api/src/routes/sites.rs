@@ -1,4 +1,4 @@
-use crate::auth::AuthUser;
+use crate::auth::HostUser;
 use crate::db;
 use crate::error::{ApiError, ApiResult};
 use crate::services::site_service::{self, CreateSiteRequest};
@@ -17,7 +17,7 @@ pub fn router() -> Router<AppState> {
 }
 
 async fn list_sites(
-    AuthUser(user): AuthUser,
+    HostUser(user): HostUser,
     State(state): State<AppState>,
 ) -> ApiResult<Json<Vec<Site>>> {
     let sites = if user.is_admin {
@@ -36,7 +36,7 @@ struct CreateSiteBody {
 }
 
 async fn create_site(
-    AuthUser(user): AuthUser,
+    HostUser(user): HostUser,
     State(state): State<AppState>,
     Json(body): Json<CreateSiteBody>,
 ) -> ApiResult<Json<Site>> {
@@ -67,7 +67,7 @@ async fn create_site(
 }
 
 async fn delete_site(
-    AuthUser(user): AuthUser,
+    HostUser(user): HostUser,
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<serde_json::Value>> {

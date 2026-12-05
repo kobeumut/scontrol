@@ -4,8 +4,10 @@ pub mod api_keys;
 pub mod auth;
 pub mod backup_schedules;
 pub mod backups;
+pub mod billing;
 pub mod compose_projects;
 pub mod cron;
+pub mod customers;
 pub mod database_services;
 pub mod databases;
 pub mod deploy_tokens;
@@ -19,6 +21,8 @@ pub mod metrics;
 pub mod notifications;
 pub mod observability;
 pub mod openapi;
+pub mod plans;
+pub mod pools;
 pub mod previews;
 pub mod projects;
 pub mod registries;
@@ -63,6 +67,10 @@ pub fn build_router(state: AppState) -> Router {
         .nest("/api/access", access::router())
         .nest("/api/api-keys", api_keys::router())
         .nest("/api/servers", servers::router())
+        .nest("/api/pools", pools::router())
+        .nest("/api/plans", plans::router())
+        .nest("/api/customers", customers::router())
+        .nest("/api/billing", billing::router())
         .route("/api/openapi.json", axum::routing::get(openapi::serve))
         // `/health` serves Nginx/systemd probes; the SPA calls everything
         // under `/api`, so the same handlers are mounted there too.
@@ -76,3 +84,5 @@ pub fn build_router(state: AppState) -> Router {
 mod admin_tests;
 #[cfg(test)]
 mod rbac_tests;
+#[cfg(test)]
+mod reseller_tests;

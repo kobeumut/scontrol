@@ -781,7 +781,9 @@ async fn resources_are_set_in_whole_units_with_their_own_permissions() {
     for bad in [
         json!({ "memory_mb": 200, "cpu_millis": 500 }),
         json!({ "memory_mb": 0, "cpu_millis": 500 }),
-        json!({ "memory_mb": 256 }),
+        // (Memory alone is valid since GENE-267: it gets the CPU share of
+        // its units. CPU alone is not.)
+        json!({ "cpu_millis": 500 }),
         json!({ "memory_mb": 256, "cpu_millis": 10 }),
         json!({ "memory_mb": 256, "cpu_millis": 500, "replicas": 2 }),
     ] {

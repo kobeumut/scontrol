@@ -1,4 +1,4 @@
-use crate::auth::AuthUser;
+use crate::auth::HostUser;
 use crate::db;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -19,7 +19,7 @@ struct IssueCertBody {
 }
 
 async fn issue(
-    AuthUser(user): AuthUser,
+    HostUser(user): HostUser,
     State(state): State<AppState>,
     Path(site_id): Path<Uuid>,
     Json(body): Json<IssueCertBody>,

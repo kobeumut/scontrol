@@ -528,6 +528,7 @@ pub async fn clone_environment(
         .map(|s| (s.id, s))
         .collect();
     let mut added: HashMap<Uuid, i64> = HashMap::new();
+    let mut added_memory: HashMap<Uuid, i64> = HashMap::new();
     for service in &services {
         let server = servers
             .get(&service.server_id)
@@ -537,7 +538,19 @@ pub async fn clone_environment(
         *count += 1;
         let mut probe = server.clone();
         probe.service_count += *count - 1;
-        if let Some(reason) = crate::services::placement::ineligible_reason(&probe, needs_docker) {
+        // Every copy reserves what its original does; earlier copies in
+        // this clone count too.
+        let memory = added_memory.entry(server.id).or_default();
+        probe.reserved_memory_mb += *memory;
+        *memory += service
+            .resource_limits
+            .map_or(0, |l| i64::from(l.memory_mb));
+        let demand = crate::services::placement::Demand {
+            needs_docker,
+            memory_mb: service.resource_limits.map(|l| l.memory_mb),
+            cpu_millis: None,
+        };
+        if let Some(reason) = crate::services::placement::ineligible_reason(&probe, &demand) {
             return Err(ApiError::Conflict(format!(
                 "cannot clone {}: {reason}",
                 service.slug
@@ -632,6 +645,15 @@ pub async fn clone_environment(
             request.owner_user_id,
             environment.id,
             &service.source,
+            // On its original's server with its original's reservation,
+            // from the first write: the quota, pool and capacity rules of
+            // migration 0026 judge each copy inside this transaction, and a
+            // refusal rolls the whole clone back.
+            &db::compose_projects::Allocation {
+                server_id: service.server_id,
+                memory_mb: service.resource_limits.map(|l| l.memory_mb),
+                cpu_millis: service.resource_limits.map(|l| l.cpu_millis),
+            },
         )
         .await
         .map_err(|e| {

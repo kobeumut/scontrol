@@ -65,6 +65,7 @@ async fn main() -> anyhow::Result<()> {
     if interrupted > 0 {
         tracing::warn!(interrupted, "marked interrupted backup runs as failed");
     }
+    services::billing::start(state.db.clone());
     state.deploy_queue.start_workers(
         state.db.clone(),
         state.agents.clone(),
