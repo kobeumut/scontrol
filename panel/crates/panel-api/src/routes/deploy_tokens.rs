@@ -186,9 +186,9 @@ async fn revoke(
 /// Optional fields of the deploy request. Anything else (`branch`,
 /// `commit`, …) is refused rather than ignored, so a caller never believes
 /// it deployed something it did not.
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct DeployBody {
+pub(crate) struct DeployBody {
     /// Image to deploy this once, for an image application (`caprover deploy
     /// -i`). Checked like a stored image, and it may only change the tag or
     /// digest of the service's own image: deploying a service is not
@@ -246,7 +246,23 @@ fn parse_body(body: &[u8]) -> ApiResult<DeployBody> {
     serde_json::from_value(value).map_err(|_| invalid())
 }
 
-async fn deploy(
+/// Queues a deployment of the token's service (CI: `curl -X POST -H
+/// "Authorization: Bearer scd_…" …/api/deploy-tokens/deploy`). Every token
+/// failure is `401`.
+#[utoipa::path(
+    post,
+    operation_id = "deployWithToken",
+    path = "/api/deploy-tokens/deploy",
+    tag = "deploy",
+    request_body(content = Option<DeployBody>, description = "Optional; empty body deploys as configured"),
+    responses(
+        (status = 202, description = "Queued", body = crate::routes::openapi::DeploymentInfoDoc),
+        (status = 400, description = "Invalid body or image"),
+        (status = 401, description = "Missing, unknown, revoked, or expired token"),
+    ),
+    security(("deploy_token" = []))
+)]
+pub(crate) async fn deploy(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: Bytes,

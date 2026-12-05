@@ -12,6 +12,7 @@ pub mod observability;
 pub mod pki;
 pub mod previews;
 pub mod rbac;
+pub mod resources;
 pub mod schedule;
 pub mod security;
 pub mod templates;

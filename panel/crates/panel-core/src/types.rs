@@ -808,6 +808,11 @@ pub struct ComposeProject {
     /// The catalogue template the service was installed from, if any.
     #[serde(default)]
     pub template_id: Option<String>,
+    /// Memory and CPU limits set through vertical scaling, applied to every
+    /// container of the service on its next deployment. `None`: no panel
+    /// limit (an application or database spec may still set its own).
+    #[serde(default)]
+    pub resource_limits: Option<crate::previews::ResourceLimits>,
     pub status: DeploymentStatus,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,

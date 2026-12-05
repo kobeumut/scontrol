@@ -100,6 +100,12 @@ Status: ✅ done · 🟡 partial · ⬜ planned · ✖ out of scope.
 | CapRover app description and grouping | `description` and `tags` on every service, tag filter in the API and the list | CR1 | ✅ (GENE-265) |
 | CapRover one-click apps | Five more vetted templates, each run on real Docker (see Templates) | CR1 | ✅ (GENE-265) |
 | CapRover tarball/source upload, replicas | — | — | ✖ not in this round |
+| Jelastic environment start/stop/restart | All services of an environment at once, each through its own server's agent, per-service result; MCP tools | JE2 | ✅ (GENE-266) |
+| Jelastic environment info | `GET …/environments/:id/summary`: services, status, domains, last deployment, reserved resources | JE2 | ✅ (GENE-266) |
+| Jelastic environment clone | Definitions and variables (re-sealed) into a new environment; no domains or data; databases get new credentials and port | JE2 | ✅ (GENE-266) |
+| Jelastic vertical scaling (cloudlets) | Memory in 128 MiB units and CPU per service, through the Compose override | JE2 | ✅ (GENE-266) |
+| Jelastic-style public API | Generated OpenAPI 3.1 at `/api/openapi.json`, API page | JE2 | ✅ (core endpoints; rest pending) |
+| Reseller, sub-users, pools, pricing | — | JE3 | ⏳ (GENE-267) |
 | Redirects, basic auth, path prefix, custom certs | Typed vhost options: `return 301/302`, `auth_basic_user_file`, `location /prefix/`, certificate files stored 0600 | D5 | ✅ |
 | Web terminal | Agent-side PTY running `docker exec` argv only, behind admin RBAC and audit. No host root shell | D5 | ✅ |
 | Swarm cluster management | — | — | ✖ (multi-host by placement, not Swarm) |

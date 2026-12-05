@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, name, slug, owner_user_id, environment_id, env_layered, server_id, source, description, tags, template_id, status, created_at, updated_at FROM compose_projects WHERE id = $1",
+  "query": "SELECT id, name, slug, owner_user_id, environment_id, env_layered, server_id, source, description, tags, template_id, memory_mb, cpu_millis, status, created_at, updated_at FROM compose_projects ORDER BY created_at DESC",
   "describe": {
     "columns": [
       {
@@ -60,24 +60,32 @@
       },
       {
         "ordinal": 11,
+        "name": "memory_mb",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 12,
+        "name": "cpu_millis",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 13,
         "name": "status",
         "type_info": "Text"
       },
       {
-        "ordinal": 12,
+        "ordinal": 14,
         "name": "created_at",
         "type_info": "Timestamptz"
       },
       {
-        "ordinal": 13,
+        "ordinal": 15,
         "name": "updated_at",
         "type_info": "Timestamptz"
       }
     ],
     "parameters": {
-      "Left": [
-        "Uuid"
-      ]
+      "Left": []
     },
     "nullable": [
       false,
@@ -91,10 +99,12 @@
       false,
       false,
       true,
+      true,
+      true,
       false,
       false,
       false
     ]
   },
-  "hash": "6371ad49d3f304f3679e7c30555b58b2f15b56676266997217adb4e34f6460a8"
+  "hash": "ba4dc8d47f30c9336a717d20742a82d550f2e7f4d479a987b447202f66ba2450"
 }

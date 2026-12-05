@@ -37,6 +37,8 @@ const DEPLOY_LOG: &str =
 struct Host {
     /// Running services by project slug.
     services: Mutex<HashMap<String, Vec<ComposeServiceInfo>>>,
+    /// Services a stop put aside, restored by a start.
+    stopped: Mutex<HashMap<String, Vec<ComposeServiceInfo>>>,
     /// Slow deployments in progress, woken by a cancellation.
     slow_deploys: Mutex<HashMap<Uuid, Arc<tokio::sync::Notify>>>,
     backups: Mutex<Vec<BackupObject>>,
@@ -242,11 +244,26 @@ async fn respond(agent: &Agent, request: AgentRequest) -> AgentResponse {
             AgentResponse::from_core_result(Ok(running.is_some()))
         }
         AgentRequest::StopComposeProject(params) => {
-            host.services.lock().unwrap().remove(&params.project_slug);
+            if let Some(services) = host.services.lock().unwrap().remove(&params.project_slug) {
+                host.stopped
+                    .lock()
+                    .unwrap()
+                    .insert(params.project_slug.clone(), services);
+            }
             AgentResponse::from_core_result(agent.mock.stop_compose_project(params).await)
+        }
+        AgentRequest::StartComposeProject(params) => {
+            if let Some(services) = host.stopped.lock().unwrap().remove(&params.project_slug) {
+                host.services
+                    .lock()
+                    .unwrap()
+                    .insert(params.project_slug.clone(), services);
+            }
+            AgentResponse::from_core_result(agent.mock.start_compose_project(params).await)
         }
         AgentRequest::RemoveComposeProject(params) => {
             host.services.lock().unwrap().remove(&params.project_slug);
+            host.stopped.lock().unwrap().remove(&params.project_slug);
             AgentResponse::from_core_result(agent.mock.remove_compose_project(params).await)
         }
         AgentRequest::ListComposeProjectServices(params) => {

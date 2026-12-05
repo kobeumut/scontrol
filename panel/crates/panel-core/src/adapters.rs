@@ -175,8 +175,10 @@ pub struct DeployComposeProjectParams {
     /// environment file and domains.
     #[serde(default)]
     pub rollback: Option<RollbackTarget>,
-    /// Memory, CPU and PID limits the agent applies to every service through
-    /// the generated override (pull request previews).
+    /// Memory (no swap) and CPU limits the agent applies to every container
+    /// of the project through the generated override: a pull request
+    /// preview's settings, or a service's own vertical-scaling limits. The
+    /// PID cap is added only for `ephemeral` (preview) projects.
     #[serde(default)]
     pub resource_limits: Option<crate::previews::ResourceLimits>,
     /// A temporary project (pull request preview): its named volumes are
@@ -797,6 +799,9 @@ pub trait AdapterPort: Send + Sync {
     async fn write_docker_config(&self, params: WriteDockerConfigParams) -> CoreResult<()>;
     async fn test_docker_registry(&self, params: TestDockerRegistryParams) -> CoreResult<()>;
     async fn stop_compose_project(&self, params: ComposeProjectActionParams) -> CoreResult<()>;
+    /// Starts the stopped containers of the last deployed model
+    /// (`docker compose start`); nothing is fetched, built, or pulled.
+    async fn start_compose_project(&self, params: ComposeProjectActionParams) -> CoreResult<()>;
     /// `docker compose restart` of the last deployed project model.
     async fn restart_compose_project(&self, params: ComposeProjectActionParams) -> CoreResult<()>;
     async fn set_database_exposure(&self, params: SetDatabaseExposureParams) -> CoreResult<()>;
@@ -1131,6 +1136,13 @@ pub mod mock {
             _params: ComposeProjectActionParams,
         ) -> CoreResult<()> {
             self.record("stop_compose_project")
+        }
+
+        async fn start_compose_project(
+            &self,
+            _params: ComposeProjectActionParams,
+        ) -> CoreResult<()> {
+            self.record("start_compose_project")
         }
 
         async fn restart_compose_project(

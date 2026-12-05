@@ -360,6 +360,21 @@ impl AdapterPort for LocalAdapter {
         }
     }
 
+    async fn start_compose_project(&self, params: ComposeProjectActionParams) -> CoreResult<()> {
+        #[cfg(feature = "docker")]
+        {
+            if !self.config.docker_enabled() {
+                return Err(Self::feature_disabled("docker"));
+            }
+            return compose::start(&self.config, params).await;
+        }
+        #[cfg(not(feature = "docker"))]
+        {
+            let _ = params;
+            Err(Self::feature_disabled("docker"))
+        }
+    }
+
     async fn restart_compose_project(&self, params: ComposeProjectActionParams) -> CoreResult<()> {
         #[cfg(feature = "docker")]
         {

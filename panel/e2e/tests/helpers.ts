@@ -29,7 +29,7 @@ export async function openTab(page: Page, name: string) {
 /** Labels of the sidebar entries an administrator sees, in order. */
 export const NAV_ENTRIES = [
   'Projects', 'Services', 'Templates', 'Databases', 'Monitoring', 'Observability', 'Backups', 'Hosted sites',
-  'Registries', 'GitHub Apps', 'Notifications', 'Servers', 'Access', 'API keys', 'Account',
+  'Registries', 'GitHub Apps', 'Notifications', 'Servers', 'Access', 'API keys', 'API', 'Account',
 ];
 
 /**

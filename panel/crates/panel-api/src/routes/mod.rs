@@ -10,6 +10,7 @@ pub mod database_services;
 pub mod databases;
 pub mod deploy_tokens;
 pub mod domain_options;
+pub mod environments;
 pub mod firewall;
 pub mod github_apps;
 pub mod health;
@@ -17,11 +18,13 @@ pub mod mcp;
 pub mod metrics;
 pub mod notifications;
 pub mod observability;
+pub mod openapi;
 pub mod previews;
 pub mod projects;
 pub mod registries;
 pub mod scheduled_jobs;
 pub mod servers;
+pub mod service_resources;
 pub mod shared_network;
 pub mod sites;
 pub mod templates;
@@ -60,6 +63,7 @@ pub fn build_router(state: AppState) -> Router {
         .nest("/api/access", access::router())
         .nest("/api/api-keys", api_keys::router())
         .nest("/api/servers", servers::router())
+        .route("/api/openapi.json", axum::routing::get(openapi::serve))
         // `/health` serves Nginx/systemd probes; the SPA calls everything
         // under `/api`, so the same handlers are mounted there too.
         .nest("/health", health::router())

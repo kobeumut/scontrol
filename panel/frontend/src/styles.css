@@ -143,3 +143,8 @@ table.services-overview td { padding-top:12px; padding-bottom:12px; } .env-conte
 .row-note { margin-top:3px; }.row-note + .chips { margin-top:6px; }
 .snippet { margin:0; padding:10px 12px; background:#121714; color:#d9e2d3; font:12px/1.5 'DM Mono',monospace; white-space:pre-wrap; word-break:break-all; overflow:auto; }
 td.actions .link:disabled { cursor:not-allowed; }
+
+/* Environment lifecycle and clone (projects page). */
+.env-actions { margin: 0.25rem 0 0.75rem; }
+.env-actions ul { margin: 0.25rem 0 0; padding-left: 1.25rem; }
+.api-example { white-space:pre-wrap; overflow-wrap:anywhere; margin:4px 0 0; }

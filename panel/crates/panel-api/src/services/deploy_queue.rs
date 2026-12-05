@@ -434,6 +434,10 @@ async fn execute(
         None
     };
     let (rollback, rollback_commit) = rollback.unzip();
+    // A static site runs no container to limit.
+    let project_limits = project
+        .resource_limits
+        .filter(|_| !matches!(project.source, ComposeSource::Static(_)));
     let shared_network = shared_network_for(db, &project, preview.is_some())
         .await
         .map_err(|e| CoreError::External(format!("loading network settings: {e}")))?;
@@ -460,7 +464,9 @@ async fn execute(
             git_credentials,
             database,
             rollback,
-            resource_limits: preview.as_ref().map(|p| p.limits),
+            // A preview runs under its settings' limits; any other service
+            // under its own vertical-scaling limits, if it has any.
+            resource_limits: preview.as_ref().map(|p| p.limits).or(project_limits),
             ephemeral: preview.is_some(),
             shared_network,
         })
@@ -703,6 +709,39 @@ mod tests {
 
         let next = claim_for(&pool, project.id).await.expect("second job");
         assert_eq!(next.id, second.id);
+    }
+
+    #[tokio::test]
+    async fn vertical_scaling_limits_reach_the_agent() {
+        let _serial = QUEUE_TESTS.lock().await;
+        let pool = test_pool().await;
+        let project = project(&pool).await;
+        let limits = panel_core::previews::ResourceLimits {
+            memory_mb: 384,
+            cpu_millis: 750,
+        };
+        compose_projects::set_resource_limits(&pool, project.id, Some(limits))
+            .await
+            .unwrap();
+        let queue = DeployQueue::new();
+        queue
+            .enqueue(&pool, project.id, &project.slug, false, "manual")
+            .await
+            .unwrap();
+        let claimed = claim_for(&pool, project.id).await.expect("job");
+        let agent = MockAdapter::new();
+        run_job(
+            &pool,
+            &agent,
+            &test_secrets(),
+            &test_support::github_apps(),
+            claimed,
+        )
+        .await;
+        let sent = agent.deploys.lock().unwrap();
+        let sent = sent.last().expect("a deployment reached the agent");
+        assert_eq!(sent.resource_limits, Some(limits));
+        assert!(!sent.ephemeral, "limits do not make a service temporary");
     }
 
     #[tokio::test]

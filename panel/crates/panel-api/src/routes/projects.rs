@@ -38,18 +38,21 @@ pub fn router() -> Router<AppState> {
             "/:id/environments/:environment_id/variables",
             get(environment_variables).put(update_environment_variables),
         )
+        .merge(crate::routes::environments::router())
 }
 
-#[derive(Serialize)]
-struct EnvironmentView {
+#[derive(Serialize, utoipa::ToSchema)]
+pub(crate) struct EnvironmentView {
     #[serde(flatten)]
+    #[schema(value_type = crate::routes::openapi::EnvironmentDoc)]
     environment: Environment,
     service_count: i64,
 }
 
-#[derive(Serialize)]
-struct ProjectView {
+#[derive(Serialize, utoipa::ToSchema)]
+pub(crate) struct ProjectView {
     #[serde(flatten)]
+    #[schema(value_type = crate::routes::openapi::ProjectDoc)]
     project: Project,
     environments: Vec<EnvironmentView>,
 }
@@ -90,7 +93,16 @@ async fn view(state: &AppState, principal: &Principal, project: Project) -> ApiR
     })
 }
 
-async fn list(
+/// Projects the caller can read, with the environments it can read.
+#[utoipa::path(
+    get,
+    operation_id = "listProjects",
+    path = "/api/projects",
+    tag = "projects",
+    responses((status = 200, description = "Projects", body = Vec<ProjectView>)),
+    security(("session" = []), ("api_key" = []))
+)]
+pub(crate) async fn list(
     Authenticated(principal): Authenticated,
     State(state): State<AppState>,
 ) -> ApiResult<Json<Vec<ProjectView>>> {
@@ -109,7 +121,21 @@ async fn list(
     Ok(Json(views))
 }
 
-async fn show(
+/// One project and the environments the caller can read.
+#[utoipa::path(
+    get,
+    operation_id = "getProject",
+    path = "/api/projects/{id}",
+    tag = "projects",
+    params(("id" = Uuid, Path, description = "Project")),
+    responses(
+        (status = 200, description = "Project", body = ProjectView),
+        (status = 403, description = "Missing projects:read"),
+        (status = 404, description = "No such project"),
+    ),
+    security(("session" = []), ("api_key" = []))
+)]
+pub(crate) async fn show(
     Authenticated(principal): Authenticated,
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
@@ -124,8 +150,8 @@ async fn show(
     Ok(Json(view(&state, &principal, project).await?))
 }
 
-#[derive(Deserialize)]
-struct CreateProjectBody {
+#[derive(Deserialize, utoipa::ToSchema)]
+pub(crate) struct CreateProjectBody {
     name: String,
     slug: String,
     /// Name of the first environment (default `production`).
@@ -133,7 +159,21 @@ struct CreateProjectBody {
     environment_name: Option<String>,
 }
 
-async fn create(
+/// Creates a project with its first environment.
+#[utoipa::path(
+    post,
+    operation_id = "createProject",
+    path = "/api/projects",
+    tag = "projects",
+    request_body = CreateProjectBody,
+    responses(
+        (status = 201, description = "Created", body = ProjectView),
+        (status = 403, description = "Missing projects:create"),
+        (status = 409, description = "Slug taken"),
+    ),
+    security(("session" = []), ("api_key" = []))
+)]
+pub(crate) async fn create(
     Require {
         principal: user, ..
     }: Require<perm::ProjectsCreate>,
@@ -235,15 +275,30 @@ async fn remove(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Deserialize)]
-struct CreateEnvironmentBody {
+#[derive(Deserialize, utoipa::ToSchema)]
+pub(crate) struct CreateEnvironmentBody {
     name: String,
     /// Derived from `name` when omitted.
     #[serde(default)]
     slug: Option<String>,
 }
 
-async fn create_environment(
+/// Adds an environment to a project.
+#[utoipa::path(
+    post,
+    operation_id = "createEnvironment",
+    path = "/api/projects/{id}/environments",
+    tag = "projects",
+    params(("id" = Uuid, Path, description = "Project")),
+    request_body = CreateEnvironmentBody,
+    responses(
+        (status = 201, description = "Created", body = crate::routes::openapi::EnvironmentDoc),
+        (status = 403, description = "Missing projects:update"),
+        (status = 409, description = "Slug taken"),
+    ),
+    security(("session" = []), ("api_key" = []))
+)]
+pub(crate) async fn create_environment(
     ProjectAccess {
         principal: user, ..
     }: ProjectAccess<perm::ProjectsUpdate>,
@@ -272,7 +327,21 @@ async fn create_environment(
     Ok((StatusCode::CREATED, Json(environment)))
 }
 
-async fn remove_environment(
+/// Deletes an empty environment and its variables.
+#[utoipa::path(
+    delete,
+    operation_id = "deleteEnvironment",
+    path = "/api/projects/{id}/environments/{environment_id}",
+    tag = "projects",
+    params(("id" = Uuid, Path, description = "Project"), ("environment_id" = Uuid, Path, description = "Environment")),
+    responses(
+        (status = 204, description = "Deleted"),
+        (status = 403, description = "Missing projects:delete"),
+        (status = 409, description = "The environment still holds services"),
+    ),
+    security(("session" = []), ("api_key" = []))
+)]
+pub(crate) async fn remove_environment(
     ProjectAccess {
         principal: user, ..
     }: ProjectAccess<perm::ProjectsDelete>,
@@ -434,7 +503,7 @@ fn validate_name_and_slug(name: &str, slug: &str) -> ApiResult<()> {
 }
 
 /// `Staging EU` → `staging-eu`, checked against the slug rules.
-fn slugify(name: &str) -> ApiResult<String> {
+pub(crate) fn slugify(name: &str) -> ApiResult<String> {
     let mut slug = String::new();
     for c in name.trim().chars() {
         if c.is_ascii_alphanumeric() {

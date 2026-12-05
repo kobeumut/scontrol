@@ -5,7 +5,8 @@ import {
   api, ApplicationBuild, ApplicationSpec, BUILD_TOOL_LABELS, BuildTool, ComposeProject, ComposeSource,
   DATABASE_ENGINE_LABELS,
   DeployToken, Deployment, DeploymentSnapshot, Domain, duration, formatTime, GitAccess, gitCheckout, GitHubApp, gitTransport, imageRepository, isActive, isGitHubHttps,
-  kindLabel, LOCAL_SERVER_ID, LogChunk, parseTags, Project, Server, RestartPolicy, ServiceInfo, sourceLabel, StaticSiteSpec, timeAgo, useApi,
+  formatCpu, formatMemory, kindLabel, LOCAL_SERVER_ID, LogChunk, MAX_SERVICE_MEMORY_MB, parseTags, Project, RESOURCE_UNIT_MB, Server,
+  RestartPolicy, ServiceInfo, sourceLabel, StaticSiteSpec, timeAgo, useApi,
 } from './api';
 import { ScheduledJobs } from './ScheduledJobs';
 import { DomainOptions } from './DomainOptions';
@@ -480,6 +481,8 @@ function ProjectDetail({ id, onBack, onOpen, onOpenProject }: {
       <Services projectId={id} refreshKey={latest?.status} />
       {!isStatic && <ContainerLogs projectId={id} refreshKey={latest?.status} />}
       <Domains projectId={id} isStatic={isStatic} onDeploy={(d) => { setSelected(d.id); deployments.reload(); }} />
+      {!isStatic && <Resources project={project.data}
+        onSaved={(d) => { project.reload(); if (d) { setSelected(d.id); deployments.reload(); } }} />}
       {!isStatic && <ScheduledJobs projectId={id} />}
       {!isStatic && <ProjectTerminal projectId={id} refreshKey={latest?.status} />}
       <LayeredVariables path={`/compose-projects/${id}/variables`} layer="service" title="Variables"
@@ -536,6 +539,63 @@ function ServiceDetails({ project, onSaved }: { project: ComposeProject; onSaved
       <button type="button" className="ghost" disabled={action.busy} onClick={() => setEditing(false)}>Cancel</button>
     </div>
   </form>;
+}
+
+/**
+ * Vertical scaling: memory in whole 128 MiB units and a CPU limit for every
+ * container of the service, applied on its next deployment.
+ */
+function Resources({ project, onSaved }: { project: ComposeProject; onSaved: (deployment?: Deployment) => void }) {
+  const limits = project.resource_limits ?? null;
+  const specLimits = project.source.kind === 'application' || project.source.kind === 'database'
+    ? { memory: project.source.memory_limit_mb, cpu: project.source.cpu_limit_millis } : null;
+  const [units, setUnits] = useState(Math.max(1, Math.round((limits?.memory_mb ?? 512) / RESOURCE_UNIT_MB)));
+  const [cpu, setCpu] = useState(limits?.cpu_millis ?? 500);
+  const [redeploy, setRedeploy] = useState(true);
+  const action = useAction();
+  const memory = units * RESOURCE_UNIT_MB;
+  const save = (event: FormEvent) => {
+    event.preventDefault();
+    action.run(async () => {
+      const result = await api<{ project: ComposeProject; deployment: Deployment | null }>(`/compose-projects/${project.id}/resources`,
+        { method: 'PUT', body: { memory_mb: memory, cpu_millis: cpu, redeploy } });
+      onSaved(result.deployment ?? undefined);
+    });
+  };
+  const clear = () => action.run(async () => {
+    const result = await api<{ project: ComposeProject; deployment: Deployment | null }>(`/compose-projects/${project.id}/resources`,
+      { method: 'PUT', body: { redeploy } });
+    onSaved(result.deployment ?? undefined);
+  });
+  return <>
+    <h3>Resources</h3>
+    <p className="hint">{limits
+      ? <>Every container is limited to <strong>{formatMemory(limits.memory_mb)}</strong> ({limits.memory_mb / RESOURCE_UNIT_MB} × {RESOURCE_UNIT_MB} MiB, no swap) and <strong>{formatCpu(limits.cpu_millis)}</strong>.</>
+      : specLimits?.memory || specLimits?.cpu
+        ? <>No panel limit; the {project.source.kind} settings limit it to {specLimits.memory ? formatMemory(specLimits.memory) : 'unlimited memory'}{specLimits.cpu ? `, ${formatCpu(specLimits.cpu)}` : ''}.</>
+        : 'No limit: the containers may use what the server has.'}
+      {' '}The limits apply to each container of the service separately (a Compose file with an app and a database gets them twice), with no swap; changes apply on the next deployment.</p>
+    <form className="card" onSubmit={save} aria-label="Resource limits">
+      <div className="grid2">
+        <label>Memory per container ({formatMemory(memory)})
+          <input type="number" aria-label="Memory units" min={1} max={MAX_SERVICE_MEMORY_MB / RESOURCE_UNIT_MB} step={1} required value={units}
+            onChange={(e) => setUnits(Math.max(1, Math.floor(Number(e.target.value) || 1)))} />
+          <span className="small muted">units of {RESOURCE_UNIT_MB} MiB</span>
+        </label>
+        <label>CPU per container (thousandths of a core)
+          <input type="number" aria-label="CPU millicores" min={100} max={64000} step={50} required value={cpu}
+            onChange={(e) => setCpu(Number(e.target.value))} />
+          <span className="small muted">{formatCpu(cpu)}</span>
+        </label>
+      </div>
+      <label className="check"><input type="checkbox" checked={redeploy} onChange={(e) => setRedeploy(e.target.checked)} /> Redeploy now so the limits apply</label>
+      <ErrorLine error={action.error} />
+      <div className="toolbar">
+        <button className="action" disabled={action.busy}>{action.busy ? 'Saving…' : 'Save limits'}</button>
+        {limits && <button type="button" className="ghost" disabled={action.busy} onClick={clear}>Remove limits</button>}
+      </div>
+    </form>
+  </>;
 }
 
 /**

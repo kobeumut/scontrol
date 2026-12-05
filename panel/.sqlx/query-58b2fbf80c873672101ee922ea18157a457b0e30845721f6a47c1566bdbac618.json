@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, name, slug, owner_user_id, environment_id, env_layered, server_id, source, description, tags, template_id, status, created_at, updated_at FROM compose_projects ORDER BY created_at DESC",
+  "query": "INSERT INTO compose_projects\n               (id, name, slug, owner_user_id, environment_id, env_layered, source)\n           VALUES ($1, $2, $3, $4, $5, TRUE, $6)\n           RETURNING id, name, slug, owner_user_id, environment_id, env_layered, server_id, source,\n                     description, tags, template_id, memory_mb, cpu_millis, status, created_at, updated_at",
   "describe": {
     "columns": [
       {
@@ -60,22 +60,39 @@
       },
       {
         "ordinal": 11,
+        "name": "memory_mb",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 12,
+        "name": "cpu_millis",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 13,
         "name": "status",
         "type_info": "Text"
       },
       {
-        "ordinal": 12,
+        "ordinal": 14,
         "name": "created_at",
         "type_info": "Timestamptz"
       },
       {
-        "ordinal": 13,
+        "ordinal": 15,
         "name": "updated_at",
         "type_info": "Timestamptz"
       }
     ],
     "parameters": {
-      "Left": []
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Uuid",
+        "Uuid",
+        "Jsonb"
+      ]
     },
     "nullable": [
       false,
@@ -89,10 +106,12 @@
       false,
       false,
       true,
+      true,
+      true,
       false,
       false,
       false
     ]
   },
-  "hash": "5d88dc566dce6e8952ca4df4969b7e15a2933435ddb6c08a496b36ad2df21591"
+  "hash": "58b2fbf80c873672101ee922ea18157a457b0e30845721f6a47c1566bdbac618"
 }

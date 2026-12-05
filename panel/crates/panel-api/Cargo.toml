@@ -30,6 +30,7 @@ async-trait = { workspace = true }
 clap = { workspace = true }
 dotenvy = { workspace = true }
 schemars = { workspace = true }
+utoipa = { workspace = true }
 regex = { workspace = true }
 once_cell = { workspace = true }
 aes-gcm = { workspace = true }

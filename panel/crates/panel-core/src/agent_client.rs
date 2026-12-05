@@ -367,6 +367,10 @@ impl AdapterPort for AgentClient {
         self.call(AgentRequest::StopComposeProject(params)).await
     }
 
+    async fn start_compose_project(&self, params: ComposeProjectActionParams) -> CoreResult<()> {
+        self.call(AgentRequest::StartComposeProject(params)).await
+    }
+
     async fn restart_compose_project(&self, params: ComposeProjectActionParams) -> CoreResult<()> {
         self.call(AgentRequest::RestartComposeProject(params)).await
     }
