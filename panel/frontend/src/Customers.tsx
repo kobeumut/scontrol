@@ -16,13 +16,18 @@ export function Customers({ me }: { me?: AccessMe }) {
   const isAdmin = me?.superuser === true;
   if (!settings.data) return <section className="panel"><StateView state={settings} /></section>;
   return <>
-    <Accounts isAdmin={isAdmin} plans={plans.data ?? []} settings={settings.data} />
+    <Accounts isAdmin={isAdmin} plans={plans.data ?? []} settings={settings.data} onChanged={plans.reload} />
     {holdsGlobally(me, 'plans:manage') && <Plans isAdmin={isAdmin} plans={plans} settings={settings.data} />}
   </>;
 }
 
-function Accounts({ isAdmin, plans, settings }: { isAdmin: boolean; plans: Plan[]; settings: BillingSettings }) {
-  const accounts = useApi<ManagedAccount[]>('/customers');
+function Accounts({ isAdmin, plans, settings, onChanged }: {
+  isAdmin: boolean; plans: Plan[]; settings: BillingSettings;
+  /** An account was created, changed or deleted (the plans' account counts moved). */
+  onChanged: () => void;
+}) {
+  const list = useApi<ManagedAccount[]>('/customers');
+  const accounts = { ...list, reload: () => { list.reload(); onChanged(); } };
   const [creating, setCreating] = useState(false);
   const [crediting, setCrediting] = useState<ManagedAccount>();
   const action = useAction();

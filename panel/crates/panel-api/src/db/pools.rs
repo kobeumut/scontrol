@@ -57,9 +57,12 @@ const SERVER_SELECT: &str = "SELECT s.id, s.pool_id, s.name, s.status, s.drainin
         (s.capacity_memory_mb::BIGINT * s.overcommit_percent / 100 / 128) AS capacity_units,
         (SELECT COALESCE(SUM(c.memory_mb), 0)::BIGINT / 128 FROM compose_projects c
           WHERE c.server_id = s.id) AS reserved_units,
-        GREATEST(0, (s.capacity_memory_mb::BIGINT * s.overcommit_percent / 100
-            - (SELECT COALESCE(SUM(c.memory_mb), 0)::BIGINT FROM compose_projects c
-                WHERE c.server_id = s.id)) / 128) AS free_units
+        -- NULL (not bounded) must stay NULL: GREATEST would skip it and say 0.
+        CASE WHEN s.capacity_memory_mb IS NOT NULL THEN
+            GREATEST(0, (s.capacity_memory_mb::BIGINT * s.overcommit_percent / 100
+                - (SELECT COALESCE(SUM(c.memory_mb), 0)::BIGINT FROM compose_projects c
+                    WHERE c.server_id = s.id)) / 128)
+        END AS free_units
      FROM servers s";
 
 pub async fn servers_in(pool: &PgPool, pool_ids: &[Uuid]) -> sqlx::Result<Vec<PoolServer>> {

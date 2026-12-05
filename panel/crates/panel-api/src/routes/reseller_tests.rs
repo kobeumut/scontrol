@@ -862,6 +862,17 @@ async fn suspending_ends_access_and_deleting_needs_an_empty_account() {
         crate::error::allocation_refusal(&refused).as_deref(),
         Some("this account is suspended")
     );
+    // Nothing new is deployed for it either, whoever asks.
+    let (status, answer) = call(
+        &stack.router,
+        Auth::Cookie(&stack.admin),
+        Method::POST,
+        &format!("/api/compose-projects/{}/deploy", t.service),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert!(answer["error"].as_str().unwrap().contains("suspended"));
     stack
         .ok(
             &t.reseller_cookie,
@@ -1052,6 +1063,19 @@ async fn every_allocating_path_is_bound_by_the_quota() {
     assert_eq!(created["project"]["resource_limits"]["cpu_millis"], 200);
     assert_eq!(created["project"]["server_id"], json!(server));
     let service = id_of(&created["project"]);
+
+    // The pool's server has no capacity set: it is not bounded, which is
+    // not the same as full.
+    let available = stack
+        .ok(&cookie, Method::GET, "/api/pools/available", None)
+        .await;
+    let listed = &available["pools"][0]["servers"][0];
+    assert_eq!(listed["id"], json!(server));
+    assert!(
+        listed["capacity_units"].is_null() && listed["free_units"].is_null(),
+        "{listed}"
+    );
+    assert_eq!(listed["reserved_units"], 2);
 
     // The limits cannot be removed, and the CPU cannot be chosen.
     let uri = format!("/api/compose-projects/{service}/resources");
@@ -1245,6 +1269,18 @@ async fn placement_follows_capacity_and_pool_access() {
             .unwrap()
     };
     let place = |extra: Value| stack.create_service(Auth::Cookie(&cookie), environment, extra);
+
+    // What the customer is shown: both servers with their free units.
+    let available = stack
+        .ok(&cookie, Method::GET, "/api/pools/available", None)
+        .await;
+    let free: Vec<i64> = available["pools"][0]["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["free_units"].as_i64().unwrap())
+        .collect();
+    assert_eq!(free.iter().sum::<i64>(), 8 + 16, "{available}");
 
     // Never this host or a server outside the pool, however empty.
     let (status, first) = place(json!({ "memory_mb": 1024 })).await;

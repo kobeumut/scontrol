@@ -128,8 +128,15 @@ pub(crate) async fn account(
 ) -> ApiResult<Json<AccountOverview>> {
     let account = &principal.account;
     let plan = match account.plan_id {
-        // The caller's own plan, whoever sells it.
-        Some(id) => db::plans::find(&state.db, Realm::All, id).await?,
+        // The caller's own plan, whoever sells it, without what only its
+        // seller should know (who else holds it).
+        Some(id) => db::plans::find(&state.db, Realm::All, id)
+            .await?
+            .map(|plan| Plan {
+                accounts: 0,
+                tenant_username: None,
+                ..plan
+            }),
         None => None,
     };
     Ok(Json(AccountOverview {

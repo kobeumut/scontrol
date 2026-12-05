@@ -114,6 +114,7 @@ impl DeployQueue {
         deploy_token_id: Uuid,
         image: Option<&str>,
     ) -> ApiResult<DeploymentInfo> {
+        refuse_suspended_owner(db, project_id).await?;
         let id = Uuid::new_v4();
         let log_path = format!("agent://compose/{project_slug}/logs/{id}.log");
         let deployment = db::compose_projects::enqueue_token_deployment(
@@ -175,6 +176,7 @@ impl DeployQueue {
         trigger: &str,
         rollback_of: Option<Uuid>,
     ) -> ApiResult<DeploymentInfo> {
+        refuse_suspended_owner(db, project_id).await?;
         let id = Uuid::new_v4();
         let log_path = format!("agent://compose/{project_slug}/logs/{id}.log");
         let deployment = db::compose_projects::enqueue_deployment(
@@ -605,6 +607,32 @@ fn truncate(message: &str, max: usize) -> &str {
         Some((index, _)) => &message[..index],
         None => message,
     }
+}
+
+/// A suspended account (or one whose reseller is suspended) keeps what
+/// runs, but nothing new is deployed for it: not by a webhook, a deploy
+/// token, a rollback, or someone else's hand.
+async fn refuse_suspended_owner(db: &PgPool, project_id: Uuid) -> ApiResult<()> {
+    let suspended: Option<bool> = sqlx::query_scalar(
+        "SELECT (u.suspended_at IS NOT NULL
+                 OR COALESCE(p.account_kind = 'reseller' AND p.suspended_at IS NOT NULL, FALSE))
+                AND NOT u.is_admin
+         FROM compose_projects c
+         JOIN environments e ON e.id = c.environment_id
+         JOIN projects pr ON pr.id = e.project_id
+         JOIN users u ON u.id = pr.owner_user_id
+         LEFT JOIN users p ON p.id = u.parent_user_id
+         WHERE c.id = $1",
+    )
+    .bind(project_id)
+    .fetch_optional(db)
+    .await?;
+    if suspended == Some(true) {
+        return Err(ApiError::Conflict(
+            "the account that owns this service is suspended".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Whether the owner of the environment's project is under the reseller

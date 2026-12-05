@@ -300,6 +300,7 @@ Research basis: Dokploy source `d64ebed` (2026-11-02), inspected 2026-11-03. Ear
   - [ ] No disk or traffic metering, no proration, no invoices or payment provider; a reseller has no unit cap inside a pool besides the pool's capacity.
   - [ ] The Customers screen cannot delete an account together with its services; delete the services and projects first (or use Users as an admin).
   - [ ] `usage_records` and closed `service_allocations` rows are kept forever; add a retention setting when a real installation shows their growth.
+  - [ ] Deployments of a suspended account's services are refused in `DeployQueue::enqueue*` (manual, token, webhook, rollback); a push to an existing pull request preview queues inside the preview transaction and is not refused yet.
   - [ ] The agent change (`limits_shared`) has unit tests only; run it once on a real Docker daemon with a two-service Compose file of a plan customer.
 
 ## Validation

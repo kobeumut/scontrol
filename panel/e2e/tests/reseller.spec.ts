@@ -197,11 +197,13 @@ test('a reseller sells a plan and its customer picks memory in 128 MiB steps wit
   const price = placement.getByRole('status', { name: 'Price preview' });
   await expect(price).toContainText('0.008 USD per hour, about 5.84 USD per month');
   await expect(price).toContainText('0 of 4 units in use');
+  // Nothing is in the way: no quota, credit or capacity warning.
+  await expect(placement.getByRole('alert')).toHaveCount(0);
   await placement.getByLabel('Memory').selectOption('3');
   await expect(placement).toContainText('with 0.3 CPU');
   await expect(price).toContainText('0.012 USD per hour');
   // The server of the pool, with its free units; nothing outside the pool.
-  await expect(placement.getByLabel('Server').locator('option')).toHaveText(['automatic (most free capacity)', /^local · /]);
+  await expect(placement.getByLabel('Server').locator('option')).toHaveText(['automatic (most free capacity)', 'local · room']);
   expect(await (await buyer.page.request.get('/api/servers')).status()).toBe(403);
 
   // Created through the API with the same fields the form sends (the form's source editors are covered by compose.spec.ts).
