@@ -255,6 +255,24 @@ impl Stack {
     }
 }
 
+/// Gives a platform user from before the reseller model the built-in
+/// `admin` role globally, so it can create projects and services.
+async fn grant_everything(stack: &Stack, user: Uuid) {
+    let role = db::rbac::role_id_by_name(&stack.state.db, "admin")
+        .await
+        .unwrap()
+        .unwrap();
+    db::rbac::create_binding(
+        &stack.state.db,
+        user,
+        role,
+        panel_core::rbac::Scope::Global,
+        None,
+    )
+    .await
+    .unwrap();
+}
+
 /// One reseller with a pool of one server, a plan, a customer, a project
 /// and a service.
 struct Tenant {
@@ -394,6 +412,141 @@ async fn a_tenant_never_sees_or_changes_another_tenant() {
     )
     .await
     .unwrap();
+
+    // A second customer of the same reseller, with a project and service of
+    // its own: to the misbound customer it is as foreign as tenant B.
+    let (sibling, sibling_cookie) = stack.customer(&a.reseller_cookie, Some(a.plan)).await;
+    let (sibling_project, sibling_environment) = stack.project(&sibling_cookie).await;
+    let sibling_service = stack
+        .service(&sibling_cookie, sibling_environment, 128)
+        .await;
+    for (method, uri, body) in [
+        (
+            Method::GET,
+            format!("/api/projects/{sibling_project}"),
+            None,
+        ),
+        (
+            Method::DELETE,
+            format!("/api/projects/{sibling_project}"),
+            None,
+        ),
+        (
+            Method::GET,
+            format!("/api/projects/{sibling_project}/variables"),
+            None,
+        ),
+        (
+            Method::GET,
+            format!("/api/projects/{sibling_project}/environments/{sibling_environment}/summary"),
+            None,
+        ),
+        (
+            Method::GET,
+            format!("/api/compose-projects/{sibling_service}"),
+            None,
+        ),
+        (
+            Method::GET,
+            format!("/api/compose-projects/{sibling_service}/variables"),
+            None,
+        ),
+        (
+            Method::POST,
+            format!("/api/compose-projects/{sibling_service}/deploy"),
+            None,
+        ),
+        (
+            Method::DELETE,
+            format!("/api/compose-projects/{sibling_service}"),
+            None,
+        ),
+        (
+            Method::PUT,
+            format!("/api/compose-projects/{sibling_service}/resources"),
+            Some(json!({ "memory_mb": 256 })),
+        ),
+        (
+            Method::GET,
+            format!("/api/billing/statement?user_id={sibling}"),
+            None,
+        ),
+        (
+            Method::PATCH,
+            format!("/api/customers/{sibling}"),
+            Some(json!({ "suspended": true })),
+        ),
+    ] {
+        let (status, answer) = call(
+            &stack.router,
+            Auth::Cookie(&a.customer_cookie),
+            method.clone(),
+            &uri,
+            body,
+        )
+        .await;
+        assert!(
+            matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND),
+            "sibling {method} {uri}: {status} {answer}"
+        );
+        for id in [
+            sibling,
+            sibling_project,
+            sibling_environment,
+            sibling_service,
+        ] {
+            assert!(!answer.to_string().contains(&id.to_string()), "{uri} leaks");
+        }
+    }
+    for uri in ["/api/projects", "/api/compose-projects"] {
+        let (status, listed) = call(
+            &stack.router,
+            Auth::Cookie(&a.customer_cookie),
+            Method::GET,
+            uri,
+            None,
+        )
+        .await;
+        let listed = listed.to_string();
+        assert!(
+            listed.contains(&a.project.to_string()) || listed.contains(&a.service.to_string()),
+            "{uri}: {status} {}",
+            &listed[..listed.len().min(500)]
+        );
+        for id in [sibling_project, sibling_service] {
+            assert!(!listed.contains(&id.to_string()), "{uri} lists a sibling's");
+        }
+    }
+    let (_, answer) = call(
+        &stack.router,
+        Auth::Cookie(&a.customer_cookie),
+        Method::POST,
+        "/api/mcp",
+        Some(tool(
+            "compose_project_logs",
+            json!({ "project_id": sibling_service }),
+        )),
+    )
+    .await;
+    assert_eq!(answer["result"]["isError"], true, "{answer}");
+    let (status, _) = stack
+        .create_service(
+            Auth::Cookie(&a.customer_cookie),
+            sibling_environment,
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // The reseller still reaches both customers.
+    let (status, _) = call(
+        &stack.router,
+        Auth::Cookie(&a.reseller_cookie),
+        Method::GET,
+        &format!("/api/compose-projects/{sibling_service}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
 
     let callers = [
         ("reseller", Auth::Cookie(&a.reseller_cookie)),
@@ -698,8 +851,11 @@ async fn a_tenant_never_sees_or_changes_another_tenant() {
     let customers = stack
         .ok(&a.reseller_cookie, Method::GET, "/api/customers", None)
         .await;
-    assert_eq!(customers.as_array().unwrap().len(), 1);
-    assert_eq!(id_of(&customers[0]), a.customer);
+    let mut listed: Vec<Uuid> = customers.as_array().unwrap().iter().map(id_of).collect();
+    listed.sort();
+    let mut expected = vec![a.customer, sibling];
+    expected.sort();
+    assert_eq!(listed, expected);
     let (status, _) = call(
         &stack.router,
         Auth::Cookie(&a.reseller_cookie),
@@ -1071,11 +1227,10 @@ async fn every_allocating_path_is_bound_by_the_quota() {
         .await;
     let listed = &available["pools"][0]["servers"][0];
     assert_eq!(listed["id"], json!(server));
-    assert!(
-        listed["capacity_units"].is_null() && listed["free_units"].is_null(),
-        "{listed}"
-    );
-    assert_eq!(listed["reserved_units"], 2);
+    assert!(listed["free_units"].is_null(), "{listed}");
+    // What everyone has reserved on a shared server is not a customer's
+    // to see.
+    assert!(listed.get("reserved_units").is_none() && listed.get("capacity_units").is_none());
 
     // The limits cannot be removed, and the CPU cannot be chosen.
     let uri = format!("/api/compose-projects/{service}/resources");
@@ -1467,6 +1622,131 @@ async fn unmanaged_accounts_keep_the_earlier_behaviour() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+    // A plan given later makes the account managed, and what it already
+    // runs reserves from that moment: an unlimited service gets the default
+    // units, a limited one the CPU share of its units, a static site nothing.
+    grant_everything(&stack, legacy.id).await;
+    let (_, environment) = stack.project(&cookie).await;
+    let unlimited = stack
+        .create_service(Auth::Cookie(&cookie), environment, json!({}))
+        .await;
+    assert_eq!(unlimited.0, StatusCode::ACCEPTED, "{}", unlimited.1);
+    assert!(unlimited.1["project"]["resource_limits"].is_null());
+    let unlimited = id_of(&unlimited.1["project"]);
+    let limited = stack.service(&cookie, environment, 384).await;
+    stack
+        .ok(
+            &cookie,
+            Method::PUT,
+            &format!("/api/compose-projects/{limited}/resources"),
+            Some(json!({ "memory_mb": 384, "cpu_millis": 2500 })),
+        )
+        .await;
+    let static_site = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO compose_projects (id, name, slug, owner_user_id, source, environment_id)
+         VALUES ($1, $2, $2, $3, '{\"kind\":\"static\",\"repository_url\":\"https://git.example.com/a/site.git\",\"branch\":\"main\",\"publish_path\":\".\",\"spa\":false}', $4)",
+    )
+    .bind(static_site)
+    .bind(unique("st"))
+    .bind(legacy.id)
+    .bind(environment)
+    .execute(&stack.state.db)
+    .await
+    .unwrap();
+    let limits = |id: Uuid| {
+        let pool = stack.state.db.clone();
+        async move {
+            sqlx::query_as::<_, (Option<i32>, Option<i32>)>(
+                "SELECT memory_mb, cpu_millis FROM compose_projects WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let uri = format!("/api/customers/{}", legacy.id);
+    // A plan too small for 2 + 3 units refuses the whole change.
+    let small = stack.plan(&stack.admin, &[], 4, 0).await;
+    let (status, answer) = call(
+        &stack.router,
+        Auth::Cookie(&stack.admin),
+        Method::PATCH,
+        &uri,
+        Some(json!({ "plan_id": small })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert!(answer["error"]
+        .as_str()
+        .unwrap()
+        .contains("plan allows 4 units"));
+    assert_eq!(limits(unlimited).await, (None, None));
+    assert_eq!(limits(limited).await, (Some(384), Some(2500)));
+    let account = db::accounts::load(&stack.state.db, legacy.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(account.plan_id.is_none() && !account.is_managed());
+    // A plan with room: everything it runs is reserved, counted and metered.
+    let plan = stack.plan(&stack.admin, &[], 8, 1000).await;
+    let updated = stack
+        .ok(
+            &stack.admin,
+            Method::PATCH,
+            &uri,
+            Some(json!({ "plan_id": plan })),
+        )
+        .await;
+    assert_eq!(updated["units"], 5);
+    assert_eq!(limits(unlimited).await, (Some(256), Some(200)));
+    assert_eq!(limits(limited).await, (Some(384), Some(300)));
+    assert_eq!(limits(static_site).await, (None, None));
+    let open: Vec<(Uuid, i32)> = sqlx::query_as(
+        "SELECT service_id, units FROM service_allocations
+         WHERE owner_user_id = $1 AND ended_at IS NULL ORDER BY units",
+    )
+    .bind(legacy.id)
+    .fetch_all(&stack.state.db)
+    .await
+    .unwrap();
+    assert_eq!(open, vec![(unlimited, 2), (limited, 3)]);
+    // From now on its limits cannot be removed, and the quota binds it.
+    let cookie = test_support::session_cookie(&stack.state, legacy.id).await;
+    let (status, _) = call(
+        &stack.router,
+        Auth::Cookie(&cookie),
+        Method::PUT,
+        &format!("/api/compose-projects/{unlimited}/resources"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, answer) = call(
+        &stack.router,
+        Auth::Cookie(&cookie),
+        Method::PUT,
+        &format!("/api/compose-projects/{unlimited}/resources"),
+        Some(json!({ "memory_mb": 1024 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    // A reseller gets no credit limit: nothing would ever trigger it.
+    let (_, reseller_cookie) = stack.reseller(&[], 0).await;
+    let me = stack
+        .ok(&reseller_cookie, Method::GET, "/api/access/me", None)
+        .await;
+    let (status, _) = call(
+        &stack.router,
+        Auth::Cookie(&stack.admin),
+        Method::PATCH,
+        &format!("/api/customers/{}", me["user_id"].as_str().unwrap()),
+        Some(json!({ "credit_limit_minor": 1000 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
     // `is_admin` and the account kind cannot disagree.
     let kind: String = sqlx::query_scalar(
         "UPDATE users SET account_kind = 'admin' WHERE id = $1 RETURNING account_kind",
@@ -1577,8 +1857,9 @@ async fn metering_is_idempotent_survives_restarts_and_prices_both_sides() {
     for (units, from, to) in [(1, 0, 20), (4, 20, 50)] {
         sqlx::query(
             "INSERT INTO service_allocations
-                 (service_id, service_slug, owner_user_id, server_id, units, started_at, ended_at)
-             VALUES ($1, 'scaled', $2, $3, $4, $5, $6)",
+                 (service_id, service_slug, owner_user_id, server_id, units, started_at, ended_at,
+                  pool_id)
+             VALUES ($1, 'scaled', $2, $3, $4, $5, $6, $7)",
         )
         .bind(scaled)
         .bind(t.customer)
@@ -1586,6 +1867,7 @@ async fn metering_is_idempotent_survives_restarts_and_prices_both_sides() {
         .bind(units)
         .bind(hour + Duration::minutes(from))
         .bind(hour + Duration::minutes(to))
+        .bind(t.pool)
         .execute(&stack.state.db)
         .await
         .unwrap();
@@ -1601,6 +1883,87 @@ async fn metering_is_idempotent_survives_restarts_and_prices_both_sides() {
         .unwrap();
     // 1 unit x 20 min + 4 units x 30 min = 8400 unit-seconds = 2.333.. unit-hours.
     assert_eq!(rows(scaled).await, vec![(8400, 9333, 2333)]);
+
+    // Closing the pool to the reseller, and then taking the server out of
+    // the pool, stops new placements but not the wholesale charge for what
+    // already runs there.
+    stack
+        .ok(
+            &stack.admin,
+            Method::DELETE,
+            &format!("/api/pools/{}/resellers/{}", t.pool, t.reseller),
+            None,
+        )
+        .await;
+    stack
+        .ok(
+            &stack.admin,
+            Method::PUT,
+            &format!("/api/pools/{}/servers", t.pool),
+            Some(json!({ "server_ids": [] })),
+        )
+        .await;
+    let (status, answer) = stack
+        .create_service(
+            Auth::Cookie(&t.customer_cookie),
+            t.environment,
+            json!({ "memory_mb": 128 }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    // The pool cannot be deleted from under what is billed through it.
+    let (status, answer) = call(
+        &stack.router,
+        Auth::Cookie(&stack.admin),
+        Method::DELETE,
+        &format!("/api/pools/{}", t.pool),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    sqlx::query("DELETE FROM usage_records WHERE service_id = ANY($1) AND hour = $2")
+        .bind(vec![t.service, own])
+        .bind(hour)
+        .execute(&stack.state.db)
+        .await
+        .unwrap();
+    set_cursor(&stack, hour).await;
+    crate::services::billing::meter_due(&stack.state.db, now)
+        .await
+        .unwrap();
+    let closed_hour: Vec<(Uuid, i64, i64, Option<Uuid>)> = sqlx::query_as(
+        "SELECT service_id, retail_micros, wholesale_micros, pool_id FROM usage_records
+         WHERE service_id = ANY($1) AND hour = $2 ORDER BY retail_micros DESC",
+    )
+    .bind(vec![t.service, own])
+    .bind(hour)
+    .fetch_all(&stack.state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        closed_hour,
+        vec![
+            (t.service, 8000, 2000, Some(t.pool)),
+            (own, 0, 1000, Some(t.pool)),
+        ]
+    );
+    // Scaling keeps the reservation in the pool it was made in.
+    stack
+        .ok(
+            &t.customer_cookie,
+            Method::PUT,
+            &format!("/api/compose-projects/{}/resources", t.service),
+            Some(json!({ "memory_mb": 128 })),
+        )
+        .await;
+    let span_pool: Option<Uuid> = sqlx::query_scalar(
+        "SELECT pool_id FROM service_allocations WHERE service_id = $1 AND ended_at IS NULL",
+    )
+    .bind(t.service)
+    .fetch_one(&stack.state.db)
+    .await
+    .unwrap();
+    assert_eq!(span_pool, Some(t.pool));
 
     // Statement of the customer for this month: every line and one rounding.
     let month = Month::of(this_hour - Duration::hours(3));

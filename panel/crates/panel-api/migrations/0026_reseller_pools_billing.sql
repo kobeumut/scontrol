@@ -125,6 +125,9 @@ CREATE TABLE pool_resellers (
     pool_id UUID NOT NULL REFERENCES server_pools(id) ON DELETE CASCADE,
     reseller_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     unit_price_micros BIGINT NOT NULL DEFAULT 0 CHECK (unit_price_micros >= 0),
+    -- Closing a pool to a reseller keeps the row: nothing new is placed
+    -- through it, but what already runs there is still billed at this price.
+    closed_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (pool_id, reseller_id)
 );
@@ -192,6 +195,10 @@ CREATE TABLE service_allocations (
     -- The account that pays: the owner of the service's project.
     owner_user_id UUID NOT NULL,
     server_id UUID NOT NULL,
+    -- The pool the server was in when the reservation was made. Wholesale
+    -- is billed by this pool for as long as the reservation lasts, even if
+    -- the server later leaves the pool or the pool is closed to the reseller.
+    pool_id UUID,
     units INTEGER NOT NULL CHECK (units > 0),
     started_at TIMESTAMPTZ NOT NULL,
     ended_at TIMESTAMPTZ,
@@ -249,8 +256,9 @@ CREATE TABLE account_credits (
 CREATE INDEX idx_account_credits_user_id ON account_credits(user_id);
 
 -- Services that already carry a limit start their history now.
-INSERT INTO service_allocations (service_id, service_slug, owner_user_id, server_id, units, started_at)
-SELECT c.id, c.slug, p.owner_user_id, c.server_id, c.memory_mb / 128, now()
+INSERT INTO service_allocations (service_id, service_slug, owner_user_id, server_id, pool_id, units, started_at)
+SELECT c.id, c.slug, p.owner_user_id, c.server_id,
+       (SELECT s.pool_id FROM servers s WHERE s.id = c.server_id), c.memory_mb / 128, now()
 FROM compose_projects c
 JOIN environments e ON e.id = c.environment_id
 JOIN projects p ON p.id = e.project_id
@@ -368,9 +376,11 @@ BEGIN
                 OR (v_plan IS NOT NULL AND NOT EXISTS (
                         SELECT 1 FROM plan_pools WHERE plan_id = v_plan AND pool_id = v_pool))
                 OR (v_kind = 'reseller' AND NOT EXISTS (
-                        SELECT 1 FROM pool_resellers WHERE pool_id = v_pool AND reseller_id = v_owner))
+                        SELECT 1 FROM pool_resellers
+                        WHERE pool_id = v_pool AND reseller_id = v_owner AND closed_at IS NULL))
                 OR (v_kind <> 'reseller' AND v_parent_kind IS NOT DISTINCT FROM 'reseller' AND NOT EXISTS (
-                        SELECT 1 FROM pool_resellers WHERE pool_id = v_pool AND reseller_id = v_parent))
+                        SELECT 1 FROM pool_resellers
+                        WHERE pool_id = v_pool AND reseller_id = v_parent AND closed_at IS NULL))
             THEN
                 RAISE EXCEPTION 'this account cannot use that server' USING ERRCODE = 'SC405';
             END IF;
@@ -469,6 +479,7 @@ CREATE FUNCTION track_service_allocation() RETURNS trigger LANGUAGE plpgsql AS $
 DECLARE
     v_now TIMESTAMPTZ := clock_timestamp();
     v_owner UUID;
+    v_pool UUID;
 BEGIN
     IF TG_OP = 'UPDATE'
         AND NEW.memory_mb IS NOT DISTINCT FROM OLD.memory_mb
@@ -485,9 +496,18 @@ BEGIN
         FROM environments e JOIN projects p ON p.id = e.project_id
         WHERE e.id = NEW.environment_id;
         IF v_owner IS NOT NULL THEN
+            -- A change of size keeps the pool the reservation was made in;
+            -- only a new server (never done to a live service) reads it anew.
+            IF TG_OP = 'UPDATE' AND NEW.server_id = OLD.server_id THEN
+                SELECT pool_id INTO v_pool FROM service_allocations
+                WHERE service_id = OLD.id ORDER BY id DESC LIMIT 1;
+            END IF;
+            IF v_pool IS NULL THEN
+                SELECT pool_id INTO v_pool FROM servers WHERE id = NEW.server_id;
+            END IF;
             INSERT INTO service_allocations
-                (service_id, service_slug, owner_user_id, server_id, units, started_at)
-            VALUES (NEW.id, NEW.slug, v_owner, NEW.server_id, NEW.memory_mb / 128, v_now);
+                (service_id, service_slug, owner_user_id, server_id, pool_id, units, started_at)
+            VALUES (NEW.id, NEW.slug, v_owner, NEW.server_id, v_pool, NEW.memory_mb / 128, v_now);
         END IF;
     END IF;
     RETURN NULL;

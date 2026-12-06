@@ -17,7 +17,9 @@
 //! owner's quota; deleting it (or scaling it down) is what ends the charge.
 //!
 //! Prices are read when an hour is metered: the plan the owner holds and
-//! the wholesale price of the server's pool at that moment. A price change
+//! the reseller's wholesale price in the pool the reservation was made in
+//! (kept on the reservation; closing the pool to the reseller or moving the
+//! server out of it does not end the charge). A price change
 //! applies from the next metered hour and never rewrites recorded hours.
 
 use crate::db;
@@ -88,13 +90,15 @@ async fn meter_next_hour(pool: &PgPool, limit: DateTime<Utc>) -> anyhow::Result<
                 a.started_at, a.ended_at,
                 user_tenant(a.owner_user_id) AS tenant_id,
                 u.plan_id, pl.unit_price_micros AS retail_price_micros,
-                s.pool_id, pr.unit_price_micros AS wholesale_price_micros
+                a.pool_id, pr.unit_price_micros AS wholesale_price_micros
          FROM service_allocations a
          LEFT JOIN users u ON u.id = a.owner_user_id
          LEFT JOIN plans pl ON pl.id = u.plan_id
-         LEFT JOIN servers s ON s.id = a.server_id
+         -- By the pool the reservation was made in, closed or not: a
+         -- server that left the pool, or a pool closed to the reseller,
+         -- does not make what already runs there free.
          LEFT JOIN pool_resellers pr
-                ON pr.pool_id = s.pool_id AND pr.reseller_id = user_tenant(a.owner_user_id)
+                ON pr.pool_id = a.pool_id AND pr.reseller_id = user_tenant(a.owner_user_id)
          WHERE a.started_at < $2 AND (a.ended_at IS NULL OR a.ended_at > $1)
          ORDER BY a.service_id, a.started_at",
     )

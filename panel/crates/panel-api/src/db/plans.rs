@@ -88,7 +88,8 @@ pub async fn pools_not_allowed(
              WHERE sp.id = wanted.id
                AND ($1::uuid IS NULL OR EXISTS (
                     SELECT 1 FROM pool_resellers pr
-                    WHERE pr.pool_id = sp.id AND pr.reseller_id = $1)))",
+                    WHERE pr.pool_id = sp.id AND pr.reseller_id = $1
+                      AND pr.closed_at IS NULL)))",
     )
     .bind(tenant)
     .bind(pool_ids)

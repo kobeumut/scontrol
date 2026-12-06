@@ -41,6 +41,32 @@ pub struct Pool {
     pub created_at: DateTime<Utc>,
 }
 
+/// A server as an account that may place services on it sees it: whether
+/// it can take something, not how much everyone else has reserved there.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+pub struct AvailableServer {
+    pub id: Uuid,
+    pub name: String,
+    pub status: String,
+    pub draining: bool,
+    pub docker: bool,
+    /// Units (128 MiB) still free; `null` = not bounded.
+    pub free_units: Option<i64>,
+}
+
+impl From<&PoolServer> for AvailableServer {
+    fn from(server: &PoolServer) -> Self {
+        Self {
+            id: server.id,
+            name: server.name.clone(),
+            status: server.status.clone(),
+            draining: server.draining,
+            docker: server.docker,
+            free_units: server.free_units,
+        }
+    }
+}
+
 /// A pool as an account that may place services in it sees it.
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct AvailablePool {
@@ -50,7 +76,7 @@ pub struct AvailablePool {
     /// What the caller pays per unit per hour here, in micros: a customer's
     /// plan price, a reseller's wholesale price.
     pub unit_price_micros: i64,
-    pub servers: Vec<PoolServer>,
+    pub servers: Vec<AvailableServer>,
 }
 
 const SERVER_SELECT: &str = "SELECT s.id, s.pool_id, s.name, s.status, s.draining, s.docker,
@@ -83,7 +109,7 @@ async fn assemble(
     let resellers: Vec<PoolReseller> = sqlx::query_as(
         "SELECT pr.pool_id, pr.reseller_id, u.username, pr.unit_price_micros
          FROM pool_resellers pr JOIN users u ON u.id = pr.reseller_id
-         WHERE pr.pool_id = ANY($1) ORDER BY u.username",
+         WHERE pr.pool_id = ANY($1) AND pr.closed_at IS NULL ORDER BY u.username",
     )
     .bind(&ids)
     .fetch_all(pool)
@@ -149,6 +175,19 @@ pub async fn update(pool: &PgPool, id: Uuid, name: &str, description: &str) -> s
     Ok(result.rows_affected() == 1)
 }
 
+/// Reservations of reseller tenants still billed through the pool. While
+/// there are any, deleting the pool would delete their wholesale price.
+pub async fn billed_reservations(pool: &PgPool, id: Uuid) -> sqlx::Result<i64> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM service_allocations a
+         WHERE a.pool_id = $1 AND a.ended_at IS NULL
+           AND user_tenant(a.owner_user_id) IS NOT NULL",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+}
+
 pub async fn delete(pool: &PgPool, id: Uuid) -> sqlx::Result<bool> {
     let result = sqlx::query("DELETE FROM server_pools WHERE id = $1")
         .bind(id)
@@ -193,7 +232,7 @@ pub async fn upsert_reseller(
     let mut tx = pool.begin().await?;
     let previous: Option<i64> = sqlx::query_scalar(
         "SELECT unit_price_micros FROM pool_resellers
-         WHERE pool_id = $1 AND reseller_id = $2 FOR UPDATE",
+         WHERE pool_id = $1 AND reseller_id = $2 AND closed_at IS NULL FOR UPDATE",
     )
     .bind(id)
     .bind(reseller_id)
@@ -201,7 +240,8 @@ pub async fn upsert_reseller(
     .await?;
     sqlx::query(
         "INSERT INTO pool_resellers (pool_id, reseller_id, unit_price_micros) VALUES ($1, $2, $3)
-         ON CONFLICT (pool_id, reseller_id) DO UPDATE SET unit_price_micros = EXCLUDED.unit_price_micros",
+         ON CONFLICT (pool_id, reseller_id) DO UPDATE
+             SET unit_price_micros = EXCLUDED.unit_price_micros, closed_at = NULL",
     )
     .bind(id)
     .bind(reseller_id)
@@ -213,14 +253,18 @@ pub async fn upsert_reseller(
 }
 
 /// Closes the pool to a reseller: also takes it out of the reseller's
-/// plans. Services already placed stay where they are.
+/// plans. Services already placed stay where they are, and the row stays
+/// (closed) so the collector keeps billing them at the last wholesale price.
 pub async fn remove_reseller(pool: &PgPool, id: Uuid, reseller_id: Uuid) -> sqlx::Result<bool> {
     let mut tx = pool.begin().await?;
-    let result = sqlx::query("DELETE FROM pool_resellers WHERE pool_id = $1 AND reseller_id = $2")
-        .bind(id)
-        .bind(reseller_id)
-        .execute(&mut *tx)
-        .await?;
+    let result = sqlx::query(
+        "UPDATE pool_resellers SET closed_at = now()
+         WHERE pool_id = $1 AND reseller_id = $2 AND closed_at IS NULL",
+    )
+    .bind(id)
+    .bind(reseller_id)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query(
         "DELETE FROM plan_pools WHERE pool_id = $1
            AND plan_id IN (SELECT id FROM plans WHERE tenant_id = $2)",
@@ -246,11 +290,13 @@ pub async fn accessible_pool_ids(pool: &PgPool, account: Uuid) -> sqlx::Result<V
            AND (u.plan_id IS NULL OR EXISTS (
                 SELECT 1 FROM plan_pools pp WHERE pp.plan_id = u.plan_id AND pp.pool_id = sp.id))
            AND (u.account_kind <> 'reseller' OR EXISTS (
-                SELECT 1 FROM pool_resellers pr WHERE pr.pool_id = sp.id AND pr.reseller_id = u.id))
+                SELECT 1 FROM pool_resellers pr
+                WHERE pr.pool_id = sp.id AND pr.reseller_id = u.id AND pr.closed_at IS NULL))
            AND (u.account_kind = 'reseller' OR NOT COALESCE(p.account_kind = 'reseller', FALSE)
                 OR (u.plan_id IS NOT NULL AND EXISTS (
                     SELECT 1 FROM pool_resellers pr
-                    WHERE pr.pool_id = sp.id AND pr.reseller_id = p.id)))
+                    WHERE pr.pool_id = sp.id AND pr.reseller_id = p.id
+                      AND pr.closed_at IS NULL)))
            AND (u.account_kind = 'reseller' OR u.plan_id IS NOT NULL)
          ORDER BY sp.name",
     )
@@ -267,7 +313,8 @@ pub async fn available_to(pool: &PgPool, account: Uuid) -> sqlx::Result<Vec<Avai
         "SELECT sp.id, sp.name, sp.description,
                 COALESCE(CASE WHEN u.account_kind = 'reseller'
                               THEN (SELECT pr.unit_price_micros FROM pool_resellers pr
-                                     WHERE pr.pool_id = sp.id AND pr.reseller_id = u.id)
+                                     WHERE pr.pool_id = sp.id AND pr.reseller_id = u.id
+                                       AND pr.closed_at IS NULL)
                               ELSE (SELECT pl.unit_price_micros FROM plans pl WHERE pl.id = u.plan_id)
                          END, 0)
          FROM server_pools sp CROSS JOIN users u
@@ -284,7 +331,7 @@ pub async fn available_to(pool: &PgPool, account: Uuid) -> sqlx::Result<Vec<Avai
             servers: servers
                 .iter()
                 .filter(|s| s.pool_id == Some(id))
-                .cloned()
+                .map(AvailableServer::from)
                 .collect(),
             id,
             name,

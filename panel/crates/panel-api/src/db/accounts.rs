@@ -238,13 +238,37 @@ pub async fn insert(pool: &PgPool, account: NewAccount<'_>) -> sqlx::Result<Uuid
     .await
 }
 
+/// Gives the account a plan (or takes it away). With a plan the account is
+/// managed, and every service of a managed account reserves units: in the
+/// same transaction its services without a limit get the default units and
+/// every service the CPU share of its units. The database rules judge
+/// that like any other reservation, so a plan too small for what the
+/// account already runs, or a server without room, refuses the whole
+/// change (`SC4xx`, answered as `409`) and nothing is half applied.
 pub async fn set_plan(pool: &PgPool, id: Uuid, plan_id: Option<Uuid>) -> sqlx::Result<()> {
+    let mut tx = pool.begin().await?;
     sqlx::query("UPDATE users SET plan_id = $2, updated_at = now() WHERE id = $1")
         .bind(id)
         .bind(plan_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
-    Ok(())
+    if plan_id.is_some() {
+        // `cpu_millis = NULL` makes the trigger write the share again; a
+        // static site is left without a reservation by the trigger itself.
+        sqlx::query(
+            "UPDATE compose_projects c
+             SET memory_mb = COALESCE(c.memory_mb,
+                     (SELECT default_units * 128 FROM billing_settings)),
+                 cpu_millis = NULL
+             FROM environments e JOIN projects p ON p.id = e.project_id
+             WHERE e.id = c.environment_id AND p.owner_user_id = $1
+               AND c.source ->> 'kind' <> 'static'",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await
 }
 
 pub async fn set_credit_limit(pool: &PgPool, id: Uuid, limit: Option<i64>) -> sqlx::Result<()> {
@@ -316,8 +340,16 @@ pub async fn holdings(pool: &PgPool, id: Uuid) -> sqlx::Result<Holdings> {
 }
 
 /// Deletes an account that holds nothing. The holdings are checked again
-/// under a lock on the row, so one gained meanwhile refuses the delete.
+/// under the account's allocation lock, which the project and service rules
+/// take too: a project or service created meanwhile either is seen here or
+/// waits and then fails on the missing owner, so the cascade never removes
+/// rows whose containers would be left behind.
 pub async fn delete_empty(pool: &PgPool, id: Uuid) -> sqlx::Result<bool> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT lock_allocation('account', $1)")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
     let result = sqlx::query(
         "DELETE FROM users u WHERE u.id = $1 AND NOT u.is_admin
            AND NOT EXISTS (SELECT 1 FROM projects WHERE owner_user_id = u.id)
@@ -326,8 +358,9 @@ pub async fn delete_empty(pool: &PgPool, id: Uuid) -> sqlx::Result<bool> {
            AND NOT EXISTS (SELECT 1 FROM users k WHERE k.parent_user_id = u.id)",
     )
     .bind(id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(result.rows_affected() == 1)
 }
 

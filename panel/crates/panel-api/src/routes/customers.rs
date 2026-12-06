@@ -230,7 +230,10 @@ async fn managed(state: &AppState, principal: &Principal, id: Uuid) -> ApiResult
 #[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct UpdateBody {
-    /// A plan of the account's tenant; `null` removes the plan.
+    /// A plan of the account's tenant; `null` removes the plan. Services
+    /// the account already runs without a limit get the default units, and
+    /// the change is refused (`409`) when the plan or their server has no
+    /// room for that.
     #[serde(default, deserialize_with = "nullable")]
     #[schema(value_type = Option<Uuid>)]
     plan_id: Option<Option<Uuid>>,
@@ -260,6 +263,7 @@ pub(crate) struct UpdateBody {
         (status = 400, description = "A plan outside the account's tenant, or the caller's own account"),
         (status = 403, description = "Missing customers:manage"),
         (status = 404, description = "No such account among the caller's"),
+        (status = 409, description = "The plan's quota or a server's capacity cannot take what the account already runs"),
     ),
     security(("session" = []), ("api_key" = []))
 )]
@@ -283,6 +287,14 @@ pub(crate) async fn update(
             .ok_or_else(|| ApiError::BadRequest("plan not found".into()))?;
     }
     if let Some(Some(limit)) = body.credit_limit_minor {
+        // A limit works on what a customer owes at retail. A reseller owes
+        // the platform wholesale, which no balance tracks: a limit on it
+        // would look set and never act.
+        if before.account_kind == AccountKind::Reseller.as_str() {
+            return Err(ApiError::BadRequest(
+                "a credit limit applies to customers, not to a reseller".into(),
+            ));
+        }
         validate_amount_minor(limit).map_err(ApiError::BadRequest)?;
     }
 

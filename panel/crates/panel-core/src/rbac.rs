@@ -315,7 +315,8 @@ impl GrantSet {
 /// - a global-only permission survives only when it is
 ///   [`Permission::is_tenant_safe`].
 ///
-/// `tenant_projects` are the projects owned by the tenant's accounts.
+/// `tenant_projects` is what the account may reach at most: for a reseller
+/// the projects of its tenant, for a reseller's customer its own projects.
 pub fn confine_to_tenant(grants: Vec<Grant>, tenant_projects: &[Uuid]) -> Vec<Grant> {
     let mut confined = Vec::with_capacity(grants.len());
     for grant in grants {
@@ -426,7 +427,7 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
     },
     BuiltinRole {
         name: "reseller-staff",
-        description: "Manage a reseller's customers, plans, and billing (bind globally; it acts only inside the holder's own tenant)",
+        description: "Manage the platform's own customers, plans, and billing (bind globally to a platform account; a reseller's customer gains nothing from it)",
         permissions: &[
             Permission::CustomersManage,
             Permission::PlansManage,
@@ -775,6 +776,20 @@ mod tests {
         assert!(
             confine_to_tenant(vec![grant(Permission::ServicesRead, Scope::Global)], &[]).is_empty()
         );
+    }
+
+    #[test]
+    fn a_project_owner_holds_what_project_admin_holds() {
+        let role = BUILTIN_ROLES
+            .iter()
+            .find(|role| role.name == "project-admin")
+            .unwrap();
+        let sorted = |permissions: &[Permission]| {
+            let mut sorted = permissions.to_vec();
+            sorted.sort();
+            sorted
+        };
+        assert_eq!(sorted(PROJECT_OWNER_PERMISSIONS), sorted(role.permissions));
     }
 
     #[test]

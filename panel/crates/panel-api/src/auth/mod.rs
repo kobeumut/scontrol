@@ -152,9 +152,10 @@ async fn active_account(state: &AppState, user: &UserRow) -> Result<Account, Api
 /// it belongs to a reseller, plus what its place in the hierarchy gives it.
 ///
 /// Tenant isolation lives here, in one place, for every route and MCP tool:
-/// a member of a reseller's tenant never holds a grant that reaches a
-/// project outside that tenant, a global grant of a per-project permission,
-/// or a platform-wide permission (servers, roles, settings).
+/// a reseller never holds a grant that reaches a project outside its
+/// tenant, a reseller's customer none outside its own projects, and neither
+/// holds a global grant of a per-project permission or a platform-wide
+/// permission (servers, roles, settings).
 pub async fn user_grants(
     state: &AppState,
     user: &UserRow,
@@ -187,11 +188,25 @@ pub async fn user_grants(
             .collect()
     };
     if let Some(tenant) = account.tenant_id {
-        let projects = crate::db::accounts::tenant_project_ids(&state.db, tenant).await?;
-        grants = rbac::confine_to_tenant(grants, &projects);
         if account.kind == AccountKind::Reseller {
+            let projects = crate::db::accounts::tenant_project_ids(&state.db, tenant).await?;
+            grants = rbac::confine_to_tenant(grants, &projects);
             grants.extend(globally(rbac::RESELLER_PERMISSIONS));
             grants.extend(on_projects(&projects, rbac::RESELLER_PROJECT_PERMISSIONS));
+        } else {
+            // A customer's bindings end at its own projects: customers of
+            // one reseller are strangers to each other, so a role bound too
+            // widely reaches no sibling either.
+            // Nor does a binding make it a manager of its reseller's other
+            // customers and plans: inside a tenant only the reseller is.
+            let owned = crate::db::accounts::owned_project_ids(&state.db, user.id).await?;
+            grants = rbac::confine_to_tenant(grants, &owned);
+            grants.retain(|grant| {
+                !matches!(
+                    grant.permission,
+                    Permission::CustomersManage | Permission::PlansManage
+                )
+            });
         }
     }
     if account.is_managed() {

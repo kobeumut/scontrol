@@ -305,7 +305,9 @@ export type PoolReseller = { pool_id: string; reseller_id: string; username: str
 export type Pool = { id: string; name: string; description: string; servers: PoolServer[]; resellers: PoolReseller[] };
 
 /** A pool the signed-in account can place services in, at the price it pays. */
-export type AvailablePool = { id: string; name: string; description: string; unit_price_micros: number; servers: PoolServer[] };
+/** A server an account may place on: whether it has room, not what others reserved there. */
+export type AvailableServer = { id: string; name: string; status: string; draining: boolean; docker: boolean; free_units: number | null };
+export type AvailablePool = { id: string; name: string; description: string; unit_price_micros: number; servers: AvailableServer[] };
 export type AvailablePools = {
   /** Under a plan or a reseller: services always reserve units, only in these pools. */
   managed: boolean; default_units: number; cpu_millis_per_unit: number;

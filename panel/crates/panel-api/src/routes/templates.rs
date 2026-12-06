@@ -114,8 +114,9 @@ struct InstallBody {
     server_id: Option<Uuid>,
     #[serde(default)]
     auto_place: bool,
-    /// Memory to reserve in MiB, a multiple of 128 (one resource unit); it
-    /// applies to each container of the template.
+    /// Memory to reserve in MiB, a multiple of 128 (one resource unit). For
+    /// an account with a plan it is the whole service's, split among the
+    /// template's containers; otherwise it limits each container.
     #[serde(default)]
     memory_mb: Option<u32>,
 }

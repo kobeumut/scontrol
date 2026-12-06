@@ -96,7 +96,7 @@ pub(crate) async fn available(
                 name: pool.name,
                 description: pool.description,
                 unit_price_micros: 0,
-                servers: pool.servers,
+                servers: pool.servers.iter().map(Into::into).collect(),
             })
             .collect()
     } else {
@@ -200,13 +200,21 @@ async fn update(
 
 /// Deletes a pool. Its servers leave the pool and keep their services;
 /// accounts that could only place there can place nowhere until a plan
-/// names another pool.
+/// names another pool. Refused (`409`) while a reseller's services are
+/// still billed through it, because their wholesale price lives with the
+/// pool; closing the pool to the reseller stops new placements instead.
 async fn remove(
     Require { principal, .. }: Require<perm::PoolsManage>,
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
     let pool = find(&state, id).await?;
+    let billed = db::pools::billed_reservations(&state.db, id).await?;
+    if billed > 0 {
+        return Err(ApiError::Conflict(format!(
+            "{billed} service(s) of resellers are still billed through this pool; close the pool to its resellers instead, or delete those services first"
+        )));
+    }
     db::pools::delete(&state.db, id).await?;
     audit(
         &state,
