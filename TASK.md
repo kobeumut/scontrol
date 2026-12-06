@@ -299,10 +299,25 @@ Research basis: Dokploy source `d64ebed` (2026-11-02), inspected 2026-11-03. Ear
   - [ ] A managed account's Compose file may not use `scale`, `deploy.replicas` or `deploy.mode` (one container per Compose service); replicas would need a per-container count in the reservation.
   - [ ] The limits of a preview are fixed when it is created (they are what it reserved); changing preview settings applies to previews created afterwards.
   - [ ] No disk or traffic metering, no proration, no invoices or payment provider; a reseller has no unit cap inside a pool besides the pool's capacity.
-  - [ ] The Customers screen cannot delete an account together with its services; delete the services and projects first (or use Users as an admin).
+  - [x] The Customers screen closes an account together with its services and projects (`DELETE /api/customers/:id?delete_resources=true`, after the username is typed; GENE-271).
   - [ ] `usage_records` and closed `service_allocations` rows are kept forever; add a retention setting when a real installation shows their growth.
-  - [ ] Deployments of a suspended account's services are refused in `DeployQueue::enqueue*` (manual, token, webhook, rollback); a push to an existing pull request preview queues inside the preview transaction and is not refused yet.
-  - [ ] The agent change (`limits_shared`) has unit tests only; run it once on a real Docker daemon with a two-service Compose file of a plan customer.
+  - [x] Deployments of a suspended account's services are refused in `DeployQueue::enqueue*` (manual, token, webhook, rollback) and, since GENE-271, for a pull request preview too (`services/previews.rs` checks the parent's owner before creating or redeploying a preview).
+  - [ ] The agent change (`limits_shared`) has unit tests only; run it once on a real Docker daemon with a two-service Compose file of a plan customer (needs a Linux host with Docker; not possible on the macOS development machine, see GENE-271 below).
+
+- [x] Audit fixes of the reseller model (GENE-271, from the GENE-270 report, 2026-12-06). Migration `0027_audit_fixes.sql`; tests in `routes/reseller_tests.rs` (`GENE-271` block), `routes/previews.rs`, `routes/deploy_tokens.rs`, `panel-core/src/templates.rs`, and `e2e/tests/reseller.spec.ts`.
+  - BULGU-01: `compose_projects.owner_user_id` is the owner of the service's project (the paying account), on every create path (services, templates, database services, environment clone); migration 0027 corrects existing rows and a trigger keeps the column equal to the project owner. User purge, account holdings, admin user deletion and the ACME e-mail read the owner through the project.
+  - BULGU-02: the placement fields clamp the default units to the plan's free units and `max_units`, and the choices never exceed the plan.
+  - BULGU-03: the Projects page says a managed service's limit is shared by its containers, not per container.
+  - BULGU-04: a managed account sees no registry or GitHub App fields on the service forms and no Registry section on a service.
+  - BULGU-05: `PUT /api/billing/settings` refuses (409) a change of `currency` or `minor_decimals` once usage, fees, credits or plans are recorded.
+  - BULGU-06: `PATCH /api/customers/:id` with `plan_id: null` is refused (409) for a reseller's customer that still runs services; the Customers screen disables the choice.
+  - BULGU-07: a pull request preview of a suspended owner is not created or redeployed.
+  - BULGU-08: `set_plan` takes the account's allocation lock; `track_service_allocation` takes the pool from the row it closes (`RETURNING`); a CPU increase counts as growth in `enforce_service_allocation`.
+  - BULGU-09: the API page notes that `cpu_millis` is ignored for managed accounts; Monitoring is open to managed accounts (their own services, no host); `GET /api/billing/summary?reseller_id=` answers 404 for an unknown or non-reseller id; `run_lifecycle` runs at most 4 services per server at a time, detached from the request.
+  - Bölüm B/C: templates carry `recommended_units` and report their container count; the install form warns when the chosen units are fewer; `GET /api/pools/available?environment_id=` resolves the environment owner's plan, so an admin in a customer's project sees the customer's plan and units; the Databases form no longer flickers while the pools load; `image_override` is shown in the deployment history; a reseller closes a customer with everything it runs (`delete_resources=true`, with a typed confirmation).
+  - Verified: `cargo fmt --check`, `cargo clippy --workspace --all-targets -D warnings` (offline), `cargo sqlx prepare --check`, `cargo test --workspace` against PostgreSQL 16, `cargo check -p panel-agent --features docker,builders,mail,antivirus`, frontend `npm run build`, the Playwright suite on a fresh database, migrations 0001–0027 on an empty database.
+  - [ ] Ileride (later, out of scope here): proration of the monthly fee, tax on statements, PDF invoices, archiving or retention of `usage_records` and closed `service_allocations`.
+  - [ ] Not run: `limits_shared` on a real Docker daemon and the clean Ubuntu 24.04 installer E2E (no Linux host with Docker or a VM available on the development machine).
 
 ## Validation
 

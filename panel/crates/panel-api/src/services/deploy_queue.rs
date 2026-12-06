@@ -393,8 +393,14 @@ async fn execute(
         .await
         .map_err(|e| CoreError::External(format!("loading domains: {e}")))?;
     let certificate = preview.as_ref().and_then(|p| p.certificate.clone());
+    // The certificate's contact is the owner of the project the service
+    // runs in (the account that pays for it), not whoever created the row.
     let acme_email = if domains.iter().any(|d| d.https) {
-        db::users::find_by_id(db, project.owner_user_id)
+        let owner = db::accounts::owner_of_environment(db, project.environment_id)
+            .await
+            .map_err(|e| CoreError::External(format!("loading project owner: {e}")))?
+            .unwrap_or(project.owner_user_id);
+        db::users::find_by_id(db, owner)
             .await
             .map_err(|e| CoreError::External(format!("loading project owner: {e}")))?
             .map(|owner| owner.email)
@@ -612,7 +618,7 @@ fn truncate(message: &str, max: usize) -> &str {
 /// A suspended account (or one whose reseller is suspended) keeps what
 /// runs, but nothing new is deployed for it: not by a webhook, a deploy
 /// token, a rollback, or someone else's hand.
-async fn refuse_suspended_owner(db: &PgPool, project_id: Uuid) -> ApiResult<()> {
+pub(crate) async fn refuse_suspended_owner(db: &PgPool, project_id: Uuid) -> ApiResult<()> {
     let suspended: Option<bool> = sqlx::query_scalar(
         "SELECT (u.suspended_at IS NOT NULL
                  OR COALESCE(p.account_kind = 'reseller' AND p.suspended_at IS NOT NULL, FALSE))
@@ -637,7 +643,10 @@ async fn refuse_suspended_owner(db: &PgPool, project_id: Uuid) -> ApiResult<()> 
 
 /// Whether the owner of the environment's project is under the reseller
 /// model (a reseller, a reseller's customer, or a plan holder).
-async fn paid_by_managed_account(db: &PgPool, environment_id: Uuid) -> sqlx::Result<bool> {
+pub(crate) async fn paid_by_managed_account(
+    db: &PgPool,
+    environment_id: Uuid,
+) -> sqlx::Result<bool> {
     let Some(owner) = crate::db::accounts::owner_of_environment(db, environment_id).await? else {
         return Ok(false);
     };

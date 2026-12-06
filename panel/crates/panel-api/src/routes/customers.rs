@@ -12,14 +12,15 @@ use crate::db::accounts::{AccountKind, ManagedAccount, NewAccount, Realm};
 use crate::db::billing::Credit;
 use crate::error::{ApiError, ApiResult};
 use crate::routes::access::audit;
+use crate::services::user_purge;
 use crate::state::AppState;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::get;
 use axum::{Json, Router};
 use panel_core::billing::{validate_amount_minor, Month, MAX_AMOUNT_MINOR};
 use panel_core::rbac::{Permission, Target};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
 pub fn router() -> Router<AppState> {
@@ -286,6 +287,23 @@ pub(crate) async fn update(
             .await?
             .ok_or_else(|| ApiError::BadRequest("plan not found".into()))?;
     }
+    if let Some(None) = body.plan_id {
+        // Without a plan the hourly collector reads no retail price for a
+        // reseller's customer while the reseller keeps paying wholesale for
+        // what still runs. The services go first, or another plan.
+        let tenant = db::accounts::load(&state.db, id)
+            .await?
+            .and_then(|account| account.tenant_id);
+        if tenant.is_some() && before.plan_id.is_some() {
+            let holdings = db::accounts::holdings(&state.db, id).await?;
+            if holdings.services > 0 {
+                return Err(ApiError::Conflict(format!(
+                    "the account still runs {} service(s); they would be billed to you at wholesale and to the customer at nothing. Assign another plan, or delete the services first",
+                    holdings.services
+                )));
+            }
+        }
+    }
     if let Some(Some(limit)) = body.credit_limit_minor {
         // A limit works on what a customer owes at retail. A reseller owes
         // the platform wholesale, which no balance tracks: a limit on it
@@ -340,20 +358,41 @@ pub(crate) async fn update(
     Ok(Json(after))
 }
 
+#[derive(Deserialize, Default, utoipa::IntoParams)]
+pub(crate) struct DeleteQuery {
+    /// Tear the account's services and sites down on their servers and
+    /// delete its projects first.
+    #[serde(default)]
+    delete_resources: bool,
+}
+
+/// What closing an account removed with it.
+#[derive(Serialize, utoipa::ToSchema)]
+pub(crate) struct Closed {
+    services: Vec<String>,
+    sites: Vec<String>,
+    projects: u64,
+}
+
 /// Deletes an account that owns nothing. One that still has projects,
 /// services, sites or (a reseller) customers is refused with `409`: delete
-/// those first, so nothing keeps running unmanaged and unbilled.
+/// those first, so nothing keeps running unmanaged and unbilled — or pass
+/// `?delete_resources=true` to close the account with everything it runs:
+/// its services and sites are torn down on their servers and its projects
+/// deleted, inside the caller's tenant, then the account goes. A reseller
+/// that still has customers is refused either way.
 #[utoipa::path(
     delete,
     operation_id = "deleteCustomer",
     path = "/api/customers/{id}",
     tag = "customers",
-    params(("id" = Uuid, Path, description = "Account")),
+    params(("id" = Uuid, Path, description = "Account"), DeleteQuery),
     responses(
-        (status = 204, description = "Deleted"),
+        (status = 204, description = "Deleted; it owned nothing"),
+        (status = 200, description = "Deleted with what it ran", body = Closed),
         (status = 403, description = "Missing customers:manage"),
         (status = 404, description = "No such account among the caller's"),
-        (status = 409, description = "The account still owns projects, services, sites or customers"),
+        (status = 409, description = "The account still owns projects, services, sites or customers, or a service is deploying"),
     ),
     security(("session" = []), ("api_key" = []))
 )]
@@ -361,31 +400,55 @@ pub(crate) async fn remove(
     Require { principal, .. }: Require<perm::CustomersManage>,
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
-) -> ApiResult<StatusCode> {
+    query: Option<Query<DeleteQuery>>,
+) -> ApiResult<axum::response::Response> {
+    use axum::response::IntoResponse;
+    let Query(query) = query.unwrap_or_default();
     let account = managed(&state, &principal, id).await?;
     let holdings = db::accounts::holdings(&state.db, id).await?;
-    let refused = || {
+    let refused = |holdings: db::accounts::Holdings| {
         ApiError::Conflict(format!(
             "the account still has {} project(s), {} service(s), {} site(s) and {} customer(s); delete them first",
             holdings.projects, holdings.services, holdings.sites, holdings.customers
         ))
     };
+    let mut closed = None;
     if !holdings.is_empty() {
-        return Err(refused());
+        if !query.delete_resources || holdings.customers > 0 {
+            return Err(refused(holdings));
+        }
+        // Every service and site on its server first (nothing is touched
+        // while one is deploying), then the empty projects.
+        let purged = user_purge::purge(&state, id, principal.id).await?;
+        let projects = db::accounts::delete_owned_projects(&state.db, id).await?;
+        closed = Some(Closed {
+            services: purged.services,
+            sites: purged.sites,
+            projects,
+        });
     }
     // Checked again inside the delete: something gained meanwhile refuses it.
     if !db::accounts::delete_empty(&state.db, id).await? {
-        return Err(refused());
+        return Err(refused(db::accounts::holdings(&state.db, id).await?));
     }
     audit(
         &state,
         &principal,
         "delete_account",
         &account.username,
-        serde_json::json!({ "user_id": id, "account_kind": account.account_kind }),
+        serde_json::json!({
+            "user_id": id,
+            "account_kind": account.account_kind,
+            "removed": closed.as_ref().map(|c| serde_json::json!({
+                "services": c.services, "sites": c.sites, "projects": c.projects,
+            })),
+        }),
     )
     .await;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(match closed {
+        Some(closed) => (StatusCode::OK, Json(closed)).into_response(),
+        None => StatusCode::NO_CONTENT.into_response(),
+    })
 }
 
 async fn credits(

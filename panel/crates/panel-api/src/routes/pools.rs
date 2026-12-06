@@ -13,7 +13,7 @@ use crate::db::pools::{AvailablePool, Pool};
 use crate::error::{ApiError, ApiResult};
 use crate::routes::access::{audit, conflict_on_unique};
 use crate::state::AppState;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, put};
 use axum::{Json, Router};
@@ -53,11 +53,46 @@ pub(crate) async fn list(
     Ok(Json(db::pools::list(&state.db).await?))
 }
 
+/// The plan of the paying account and what it already uses, for a form's
+/// quota and price preview.
+#[derive(Serialize, utoipa::ToSchema)]
+pub(crate) struct PlanUse {
+    id: Uuid,
+    name: String,
+    max_units: i32,
+    max_services: i32,
+    max_projects: i32,
+    /// Retail price: millionths of a currency unit per unit per hour.
+    unit_price_micros: i64,
+    units_used: i64,
+    services_used: i64,
+    projects_used: i64,
+}
+
+#[derive(Deserialize, Default, utoipa::IntoParams)]
+pub(crate) struct AvailableQuery {
+    /// Answer for the account that pays for this environment (its
+    /// project's owner) instead of the caller's own: what an admin or a
+    /// helper creating a service in a customer's project needs to see.
+    /// Needs `services:read` on the environment.
+    #[serde(default)]
+    environment_id: Option<Uuid>,
+}
+
 #[derive(Serialize, utoipa::ToSchema)]
 pub(crate) struct Available {
-    /// Whether the caller's account is under a plan or a reseller: then
-    /// its services always reserve units and only these pools can be used.
+    /// Whether the paying account is under a plan or a reseller: then its
+    /// services always reserve units and only these pools can be used.
     managed: bool,
+    /// The account the answer is about: the caller, or the owner of the
+    /// environment asked for.
+    owner_user_id: Uuid,
+    account_kind: AccountKind,
+    /// The paying account's plan and what it uses; `null` without a plan.
+    plan: Option<PlanUse>,
+    /// The paying account is over its credit limit: nothing new can be
+    /// reserved for it.
+    blocked: bool,
     /// Units a new service gets when it names no memory.
     default_units: i32,
     /// CPU, in thousandths of a core, per unit.
@@ -67,12 +102,15 @@ pub(crate) struct Available {
     pools: Vec<AvailablePool>,
 }
 
-/// The pools the caller's own account can place services in, with their
-/// servers' free units and the price per unit and hour the caller pays.
+/// The pools the caller's own account (or, with `environment_id`, the
+/// account that pays for that environment) can place services in, with
+/// their servers' free units, the price per unit and hour that account
+/// pays, and its plan's quota.
 #[utoipa::path(
     get,
     operation_id = "listAvailablePools",
     path = "/api/pools/available",
+    params(AvailableQuery),
     tag = "pools",
     responses((status = 200, description = "Pools the caller can use", body = Available)),
     security(("session" = []), ("api_key" = []))
@@ -80,11 +118,53 @@ pub(crate) struct Available {
 pub(crate) async fn available(
     Authenticated(principal): Authenticated,
     State(state): State<AppState>,
+    query: Option<Query<AvailableQuery>>,
 ) -> ApiResult<Json<Available>> {
+    let Query(query) = query.unwrap_or_default();
     let settings = db::billing::settings(&state.db).await?;
-    let managed = principal.account.is_managed();
+    let account = match query.environment_id {
+        Some(environment_id) => {
+            let environment = db::projects::find_environment(&state.db, environment_id)
+                .await?
+                .ok_or_else(|| ApiError::NotFound("environment not found".into()))?;
+            principal.require(
+                Permission::ServicesRead,
+                Target::Environment {
+                    project: environment.project_id,
+                    environment: environment.id,
+                },
+            )?;
+            crate::services::allocation::paying_account(
+                &state.db,
+                Some(environment_id),
+                principal.id,
+            )
+            .await?
+        }
+        None => principal.account.clone(),
+    };
+    let managed = account.is_managed();
+    let plan = match account.plan_id {
+        Some(id) => {
+            let usage = db::accounts::quota_use(&state.db, account.id).await?;
+            db::plans::find(&state.db, db::accounts::Realm::All, id)
+                .await?
+                .map(|plan| PlanUse {
+                    id: plan.id,
+                    name: plan.name,
+                    max_units: plan.max_units,
+                    max_services: plan.max_services,
+                    max_projects: plan.max_projects,
+                    unit_price_micros: plan.unit_price_micros,
+                    units_used: usage.units,
+                    services_used: usage.services,
+                    projects_used: usage.projects,
+                })
+        }
+        None => None,
+    };
     let pools = if managed {
-        db::pools::available_to(&state.db, principal.account.id).await?
+        db::pools::available_to(&state.db, account.id).await?
     } else if principal.allows(Permission::ServersRead, Target::Global) {
         // Someone who may see every server may see every pool; nothing is
         // billed to an unmanaged account.
@@ -104,6 +184,10 @@ pub(crate) async fn available(
     };
     Ok(Json(Available {
         managed,
+        owner_user_id: account.id,
+        account_kind: account.kind,
+        plan,
+        blocked: account.allocation_blocked,
         default_units: settings.default_units,
         cpu_millis_per_unit: settings.cpu_millis_per_unit,
         currency: settings.currency,

@@ -247,6 +247,14 @@ pub async fn insert(pool: &PgPool, account: NewAccount<'_>) -> sqlx::Result<Uuid
 /// change (`SC4xx`, answered as `409`) and nothing is half applied.
 pub async fn set_plan(pool: &PgPool, id: Uuid, plan_id: Option<Uuid>) -> sqlx::Result<()> {
     let mut tx = pool.begin().await?;
+    // The same lock the service rules take: a service created while the
+    // plan is being assigned either waits and is judged under the plan, or
+    // is seen by the reservation update below. Without it a service of a
+    // not-yet-managed account could slip in without a reservation.
+    sqlx::query("SELECT lock_allocation('account', $1)")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("UPDATE users SET plan_id = $2, updated_at = now() WHERE id = $1")
         .bind(id)
         .bind(plan_id)
@@ -321,10 +329,15 @@ impl Holdings {
     }
 }
 
+/// Services are counted through their projects: an account holds what runs
+/// in its projects, whoever created it.
 pub async fn holdings(pool: &PgPool, id: Uuid) -> sqlx::Result<Holdings> {
     let (projects, services, sites, customers): (i64, i64, i64, i64) = sqlx::query_as(
         "SELECT (SELECT COUNT(*) FROM projects WHERE owner_user_id = $1),
-                (SELECT COUNT(*) FROM compose_projects WHERE owner_user_id = $1),
+                (SELECT COUNT(*) FROM compose_projects c
+                   JOIN environments e ON e.id = c.environment_id
+                   JOIN projects p ON p.id = e.project_id
+                  WHERE p.owner_user_id = $1),
                 (SELECT COUNT(*) FROM sites WHERE owner_user_id = $1),
                 (SELECT COUNT(*) FROM users WHERE parent_user_id = $1)",
     )
@@ -337,6 +350,17 @@ pub async fn holdings(pool: &PgPool, id: Uuid) -> sqlx::Result<Holdings> {
         sites,
         customers,
     })
+}
+
+/// Deletes every project of an account, once their services are gone
+/// (an environment that still holds a service refuses with a foreign key
+/// violation). Returns how many went.
+pub async fn delete_owned_projects(pool: &PgPool, owner: Uuid) -> sqlx::Result<u64> {
+    let deleted = sqlx::query("DELETE FROM projects WHERE owner_user_id = $1")
+        .bind(owner)
+        .execute(pool)
+        .await?;
+    Ok(deleted.rows_affected())
 }
 
 /// Deletes an account that holds nothing. The holdings are checked again
@@ -353,7 +377,10 @@ pub async fn delete_empty(pool: &PgPool, id: Uuid) -> sqlx::Result<bool> {
     let result = sqlx::query(
         "DELETE FROM users u WHERE u.id = $1 AND NOT u.is_admin
            AND NOT EXISTS (SELECT 1 FROM projects WHERE owner_user_id = u.id)
-           AND NOT EXISTS (SELECT 1 FROM compose_projects WHERE owner_user_id = u.id)
+           AND NOT EXISTS (SELECT 1 FROM compose_projects c
+                             JOIN environments e ON e.id = c.environment_id
+                             JOIN projects p ON p.id = e.project_id
+                            WHERE p.owner_user_id = u.id)
            AND NOT EXISTS (SELECT 1 FROM sites WHERE owner_user_id = u.id)
            AND NOT EXISTS (SELECT 1 FROM users k WHERE k.parent_user_id = u.id)",
     )

@@ -1,5 +1,5 @@
 import { FormEvent, useMemo, useRef, useState } from 'react';
-import { api, formatTime, LOCAL_SERVER_ID, Server, useApi } from './api';
+import { api, ComposeProject, formatTime, LOCAL_SERVER_ID, Server, sourceLabel, useApi } from './api';
 import { ErrorLine, StateView, useAction } from './ui';
 
 type Range = '1h' | '6h' | '24h' | '7d' | '30d';
@@ -52,7 +52,47 @@ function alertLabel(key: string, projects: Map<string, string>): string {
   return `Memory of ${projects.get(project) ?? 'service'}/${service} (of its limit)`;
 }
 
-export function Monitoring({ docker }: { docker: boolean }) {
+export function Monitoring({ docker, managed = false }: {
+  docker: boolean;
+  /** Under the reseller model: only the account's own services, no host. */
+  managed?: boolean;
+}) {
+  if (managed) return <ServiceMonitoring docker={docker} />;
+  return <HostMonitoring docker={docker} />;
+}
+
+/**
+ * The CPU, memory and disk I/O of the services an account can read, one at
+ * a time: what a customer gets to see of the servers it shares.
+ */
+function ServiceMonitoring({ docker }: { docker: boolean }) {
+  const [range, setRange] = useState<Range>('1h');
+  const services = useApi<ComposeProject[]>('/compose-projects', 15000);
+  const [selected, setSelected] = useState<string>();
+  const eligible = (services.data ?? []).filter((s) => s.source.kind !== 'static');
+  const chosen = eligible.find((s) => s.id === selected) ?? eligible[0];
+  return <section className="panel">
+    <div className="panel-title">
+      <h2>Monitoring</h2>
+      <div className="segmented" role="group" aria-label="Time range">
+        {RANGES.map((r) => <button key={r} className={range === r ? 'selected' : ''} onClick={() => setRange(r)}>{r}</button>)}
+      </div>
+    </div>
+    <p className="hint">What each of your services uses of what it reserved. Samples are kept at 30 s for 24 h, 5 min for 7 days, and 1 h for 30 days. Container CPU follows the <span className="mono">docker stats</span> convention: 100% is one full core.</p>
+    {!docker ? <p className="state">Docker was not selected at install time, so there are no containers to measure.</p> : <>
+      <StateView state={services} />
+      {services.data && eligible.length === 0 && <p className="state">No services to measure yet.</p>}
+      {chosen && <label className="inline">Service
+        <select aria-label="Service" value={chosen.id} onChange={(e) => setSelected(e.target.value)}>
+          {eligible.map((s) => <option key={s.id} value={s.id}>{s.name} · {sourceLabel(s.source)}</option>)}
+        </select>
+      </label>}
+      {chosen && <ProjectCharts key={chosen.id} id={chosen.id} name={chosen.name} range={range} />}
+    </>}
+  </section>;
+}
+
+function HostMonitoring({ docker }: { docker: boolean }) {
   const [range, setRange] = useState<Range>('1h');
   const [serverId, setServerId] = useState(LOCAL_SERVER_ID);
   const servers = useApi<Server[]>('/servers');

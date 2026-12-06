@@ -3,4 +3,5 @@ name = "Uptime Kuma"
 description = "Self-hosted uptime monitoring."
 category = "monitoring"
 compose = "uptime-kuma.yml"
+recommended_units = 2
 suggested_domain = { service = "uptime-kuma", port = 3001 }

@@ -736,6 +736,14 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(image.as_deref(), Some("ghcr.io/acme/shop:2.0"));
+        // ...and the deployment history shows it, so what ran is visible.
+        let listed = db::compose_projects::list_deployments(&w.state.db, w.image_app)
+            .await
+            .unwrap();
+        assert_eq!(
+            listed[0].image_override.as_deref(),
+            Some("ghcr.io/acme/shop:2.0")
+        );
         let stored = db::compose_projects::find_by_id(&w.state.db, w.image_app)
             .await
             .unwrap()

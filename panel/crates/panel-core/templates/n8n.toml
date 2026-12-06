@@ -3,6 +3,7 @@ name = "n8n"
 description = "Workflow automation with PostgreSQL. Credentials stored in n8n are encrypted with a generated key kept in the service variables, so keep a backup of them. The first visitor creates the owner account: bind the domain, then sign up right away."
 category = "automation"
 compose = "n8n.yml"
+recommended_units = 8
 suggested_domain = { service = "n8n", port = 5678 }
 
 [[variables]]

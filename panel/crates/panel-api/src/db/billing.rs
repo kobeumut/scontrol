@@ -57,6 +57,21 @@ pub async fn update_settings(
     Ok(())
 }
 
+/// Whether any amount has been recorded in the current currency scale:
+/// usage, a monthly fee, a credit, or a plan with a fee or price. From
+/// then on `currency` and `minor_decimals` are fixed, because stored
+/// amounts are not rescaled.
+pub async fn has_amounts(pool: &PgPool) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM usage_records)
+             OR EXISTS (SELECT 1 FROM monthly_charges)
+             OR EXISTS (SELECT 1 FROM account_credits)
+             OR EXISTS (SELECT 1 FROM plans)",
+    )
+    .fetch_one(pool)
+    .await
+}
+
 /// One service's usage in a month.
 #[derive(Debug, Clone, Serialize, sqlx::FromRow, utoipa::ToSchema)]
 pub struct UsageLine {

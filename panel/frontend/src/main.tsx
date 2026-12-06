@@ -75,7 +75,7 @@ const NAV: { heading: string; items: { id: Tab; label: string; needs?: Need }[] 
     { id: 'pools', label: 'Pools', needs: 'pools' },
   ] },
   { heading: 'Operate', items: [
-    { id: 'monitoring', label: 'Monitoring', needs: 'host' }, { id: 'observability', label: 'Observability', needs: 'host' },
+    { id: 'monitoring', label: 'Monitoring' }, { id: 'observability', label: 'Observability', needs: 'host' },
     { id: 'backups', label: 'Backups', needs: 'host' },
   ] },
   { heading: 'Hosting', items: [{ id: 'sites', label: 'Hosted sites', needs: 'host' }] },
@@ -185,7 +185,7 @@ function App() {
             : active === 'keys' ? <ApiKeys me={access.data} />
             : active === 'api' ? <ApiDocs onOpenKeys={() => go('keys')} />
             : active === 'observability' ? <Observability isAdmin={user.is_admin} docker={docker !== false} />
-            : active === 'monitoring' ? <Monitoring docker={docker !== false} />
+            : active === 'monitoring' ? <Monitoring docker={docker !== false} managed={managed} />
             : active === 'notifications' ? <Notifications />
             : active === 'github' ? <GitHubApps />
             : active === 'backups' ? <Backups docker={docker !== false} />
@@ -198,7 +198,7 @@ function App() {
             : active === 'templates' ? <Templates initialEnvironmentId={target.environmentId}
                 onOpenService={(serviceId) => go('services', { serviceId })} />
             : active === 'databases' ? <Databases initialEnvironmentId={target.environmentId} initialSelectedId={target.databaseId} />
-            : <ComposeProjects buildTools={health.data?.capabilities?.build_tools} initialOpenId={target.serviceId}
+            : <ComposeProjects buildTools={health.data?.capabilities?.build_tools} initialOpenId={target.serviceId} me={access.data}
                 initialEnvironmentId={target.environmentId} onOpenProject={(projectId) => go('projects', { projectId })} />}
         </div>
       </div>}

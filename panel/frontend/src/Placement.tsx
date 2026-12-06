@@ -1,7 +1,6 @@
 import { useEffect } from 'react';
 import {
-  AvailablePools, BillingAccount, formatCpu, formatMemory, formatMicros, HOURS_PER_MONTH, MAX_SERVICE_MEMORY_MB,
-  RESOURCE_UNIT_MB, useApi,
+  AvailablePools, formatCpu, formatMemory, formatMicros, HOURS_PER_MONTH, MAX_SERVICE_MEMORY_MB, RESOURCE_UNIT_MB, useApi,
 } from './api';
 import { placement, ServerSelect } from './Servers';
 
@@ -33,6 +32,18 @@ function unitChoices(max: number): number[] {
   return choices;
 }
 
+export type Placement = ReturnType<typeof useApi<AvailablePools>>;
+
+/**
+ * What placement a form has to offer: for the caller's own account, or for
+ * the account that pays for `environmentId` (its project's owner). An admin
+ * or a helper creating a service in a customer's project sees the
+ * customer's plan, pools and prices, which is what the server applies.
+ */
+export function usePlacement(environmentId?: string): Placement {
+  return useApi<AvailablePools>(environmentId ? `/pools/available?environment_id=${environmentId}` : '/pools/available');
+}
+
 /**
  * Memory in 128 MiB steps, the pool or server, and what it costs.
  *
@@ -41,25 +52,39 @@ function unitChoices(max: number): number[] {
  * and month is shown with what is left of the plan. For any other account:
  * an optional limit and the earlier server choice.
  */
-export function PlacementFields({ value, onChange, perContainer = false, memory = 'always' }: {
+export function PlacementFields({ value, onChange, environmentId, available: given, perContainer = false, memory = 'always', recommendedUnits, containers }: {
   value: PlacementValue; onChange: (value: PlacementValue) => void;
+  /** The environment the service goes to: placement follows its project's owner. */
+  environmentId?: string;
+  /** An already loaded {@link usePlacement} answer (the form shows other fields by it). */
+  available?: Placement;
   /** The limit applies to each container (Compose files, templates). */
   perContainer?: boolean;
   /** `managed`: offer the memory choice only to an account with a plan (the form has its own limit field otherwise). */
   memory?: 'always' | 'managed';
+  /** Units the application should get at least (a template's advice); fewer are warned about. */
+  recommendedUnits?: number;
+  /** Containers that share the units (a template's count). */
+  containers?: number;
 }) {
-  const available = useApi<AvailablePools>('/pools/available');
+  const own = usePlacement(given ? undefined : environmentId);
+  const available = given ?? own;
   const managed = available.data?.managed === true;
-  const account = useApi<BillingAccount>(managed ? '/billing/account' : null);
   const data = available.data;
+  const plan = data?.plan ?? null;
+  const maxUnits = Math.min(MAX_SERVICE_MEMORY_MB / RESOURCE_UNIT_MB, plan?.max_units ?? MAX_SERVICE_MEMORY_MB / RESOURCE_UNIT_MB);
 
-  // A managed account always reserves: start from the default size.
+  // A managed account always reserves: start from the default size, which
+  // the plan may cap (a plan of one unit cannot start at two). Both the
+  // default and the cap can arrive with a later answer (another environment,
+  // another owner), so the choice follows them until the user picks one.
   useEffect(() => {
-    if (managed && data && value.units === 0) onChange({ ...value, units: data.default_units });
+    if (!managed || !data) return;
+    if (value.units === 0 || value.units > maxUnits) onChange({ ...value, units: Math.max(1, Math.min(data.default_units, maxUnits)) });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [managed, data?.default_units]);
+  }, [managed, data?.default_units, maxUnits]);
 
-  if (available.loading) return <p className="state">Loading placement…</p>;
+  if (available.loading && !data) return <p className="state">Loading placement…</p>;
   if (available.error || !data) return <p className="state error" role="alert">{available.error ?? 'Placement is unavailable.'}</p>;
 
   if (!managed) {
@@ -76,10 +101,9 @@ export function PlacementFields({ value, onChange, perContainer = false, memory 
     </div>;
   }
 
-  const plan = account.data?.plan;
-  const used = account.data?.usage.units ?? 0;
+  const used = plan?.units_used ?? 0;
   const left = plan ? Math.max(0, plan.max_units - used) : undefined;
-  const servicesLeft = plan && account.data ? plan.max_services - account.data.usage.services : undefined;
+  const servicesLeft = plan ? plan.max_services - plan.services_used : undefined;
   const pools = data.pools;
   const pool = pools.find((p) => p.id === value.poolId) ?? (pools.length === 1 ? pools[0] : undefined);
   const servers = (pool ? pool.servers : pools.flatMap((p) => p.servers)).filter((s) => s.docker);
@@ -87,22 +111,27 @@ export function PlacementFields({ value, onChange, perContainer = false, memory 
   const fits = (s: { status: string; draining: boolean; free_units: number | null }) =>
     s.status === 'online' && !s.draining && (s.free_units === null || s.free_units >= value.units);
   const price = (pool ?? pools.find((p) => p.servers.some((s) => s.id === value.serverId)) ?? pools[0])?.unit_price_micros ?? 0;
-  const maxUnits = Math.min(MAX_SERVICE_MEMORY_MB / RESOURCE_UNIT_MB, plan?.max_units ?? MAX_SERVICE_MEMORY_MB / RESOURCE_UNIT_MB);
+  // The dropdown always carries the chosen size, so what is shown, what is
+  // priced and what is sent never differ (the list skips sizes above 2 GiB).
+  const choices = unitChoices(maxUnits);
+  if (value.units > 0 && !choices.includes(value.units)) choices.push(value.units);
+  choices.sort((a, b) => a - b);
   const cpu = Math.min(64000, Math.max(100, value.units * data.cpu_millis_per_unit));
-  const blocked = account.data?.balance.blocked === true;
+  const blocked = data.blocked;
   const overQuota = left !== undefined && value.units > left;
   const noRoom = value.units > 0 && !servers.some(fits);
+  const tooSmall = recommendedUnits !== undefined && value.units > 0 && value.units < recommendedUnits;
 
   return <fieldset aria-label="Resources and placement">
     <legend>Resources and placement</legend>
     {pools.length === 0 && <p className="state error" role="alert">
-      {account.data?.account_kind === 'reseller'
+      {data.account_kind === 'reseller'
         ? 'No server pool is open to your account yet. Ask the platform administrator.'
         : 'Your account has no plan with a server pool yet. Ask your provider.'}</p>}
     <div className="grid2">
       <label>Memory{perContainer ? ' for the whole service' : ''}
         <select aria-label="Memory" value={value.units} onChange={(e) => onChange({ ...value, units: Number(e.target.value) })}>
-          {unitChoices(maxUnits).map((units) => <option key={units} value={units}>
+          {choices.map((units) => <option key={units} value={units}>
             {formatMemory(units * RESOURCE_UNIT_MB)} ({units} {units === 1 ? 'unit' : 'units'})
           </option>)}
         </select>
@@ -128,9 +157,13 @@ export function PlacementFields({ value, onChange, perContainer = false, memory 
         ? <><strong>{formatMicros(price * value.units, data.currency)}</strong> per hour, about <strong>{formatMicros(price * value.units * HOURS_PER_MONTH, data.currency)}</strong> per month ({value.units} × {formatMicros(price, data.currency)} per unit-hour). </>
         : <>No charge per unit in {pool?.name ?? 'this pool'}. </>}
       Billed for as long as the service exists, running or stopped.
-      {perContainer && <> The memory and CPU are shared equally by the containers of the Compose file, one container per service.</>}
+      {perContainer && <> The memory and CPU are shared equally by the {containers !== undefined && containers > 1 ? `${containers} containers` : 'containers'} of the Compose file, one container per service.</>}
       {plan && <> Plan <strong>{plan.name}</strong>: {used} of {plan.max_units} units in use{server ? `, on ${server.name}` : ''}.</>}
     </p>
+    {tooSmall && <p className="state warn" role="alert">
+      This application needs at least {recommendedUnits} {recommendedUnits === 1 ? 'unit' : 'units'} ({formatMemory(recommendedUnits! * RESOURCE_UNIT_MB)})
+      {containers !== undefined && containers > 1 ? ` for its ${containers} containers` : ''}; with {value.units} {value.units === 1 ? 'unit' : 'units'} its containers may run out of memory and be killed.
+    </p>}
     {overQuota && <p className="state error" role="alert">Quota full: your plan has {left} {left === 1 ? 'unit' : 'units'} left and this asks for {value.units}. Scale another service down, delete one, or ask for a larger plan.</p>}
     {servicesLeft !== undefined && servicesLeft <= 0 && <p className="state error" role="alert">Quota full: your plan allows {plan?.max_services} services and all are in use.</p>}
     {blocked && <p className="state error" role="alert">The credit limit of your account is reached. New resources cannot be reserved until a payment is recorded.</p>}

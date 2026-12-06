@@ -3,4 +3,5 @@ name = "Adminer"
 description = "Lightweight database manager for PostgreSQL, MySQL, MariaDB, SQLite and more. It shows a login form to anyone who can reach it: put basic auth on its domain, and turn on the database network to reach database services of this environment."
 category = "database"
 compose = "adminer.yml"
+recommended_units = 2
 suggested_domain = { service = "adminer", port = 8080 }

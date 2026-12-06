@@ -1,6 +1,6 @@
 import { FormEvent, useState } from 'react';
-import { api, AvailablePools, ComposeProject, Deployment, Project, TemplateInfo, useApi } from './api';
-import { EMPTY_PLACEMENT, PlacementFields, placementFields, PlacementValue } from './Placement';
+import { api, ComposeProject, Deployment, formatMemory, Project, RESOURCE_UNIT_MB, TemplateInfo, useApi } from './api';
+import { EMPTY_PLACEMENT, PlacementFields, placementFields, PlacementValue, usePlacement } from './Placement';
 import { ErrorLine, StateView, useAction } from './ui';
 
 type Installed = { project: ComposeProject; deployment: Deployment | null; suggested_domain: TemplateInfo['suggested_domain'] };
@@ -52,7 +52,7 @@ export function Templates({ initialEnvironmentId, onOpenService }: {
     <div className="cards">
       {catalogue.data?.map((t) => <article key={t.id} className={`card${chosen?.id === t.id ? ' selected' : ''}`}>
         <h3>{t.name}</h3>
-        <p className="muted small category">{t.category}</p>
+        <p className="muted small category">{t.category} · {t.containers} {t.containers === 1 ? 'container' : 'containers'} · needs {formatMemory(t.recommended_units * RESOURCE_UNIT_MB)} ({t.recommended_units} {t.recommended_units === 1 ? 'unit' : 'units'})</p>
         <p className="description">{t.description}</p>
         <button className="action" onClick={() => choose(t)}>Install…</button>
       </article>)}
@@ -70,7 +70,7 @@ export function Templates({ initialEnvironmentId, onOpenService }: {
       {chosen.inputs.map((input) => <label key={input.name}>{input.label}
         <input required value={inputs[input.name] ?? ''} onChange={(e) => setInputs({ ...inputs, [input.name]: e.target.value })} />
       </label>)}
-      <TemplatePlacement value={place} onChange={setPlace} />
+      <TemplatePlacement value={place} onChange={setPlace} environmentId={environmentId || undefined} template={chosen} />
       {chosen.generated.length > 0 && <p className="hint">Generated at install: <span className="mono">{chosen.generated.join(', ')}</span></p>}
       <button className="action" disabled={action.busy}>{action.busy ? 'Installing…' : 'Install and deploy'}</button>
       <ErrorLine error={action.error} />
@@ -83,8 +83,17 @@ export function Templates({ initialEnvironmentId, onOpenService }: {
   </section>;
 }
 
-/** Templates are placed automatically; only an account with a plan chooses a size and pool. */
-function TemplatePlacement({ value, onChange }: { value: PlacementValue; onChange: (value: PlacementValue) => void }) {
-  const available = useApi<AvailablePools>('/pools/available');
-  return available.data?.managed ? <PlacementFields value={value} onChange={onChange} perContainer /> : null;
+/**
+ * Templates are placed automatically; only an account with a plan chooses a
+ * size and pool (the plan of the environment's owner). The template's
+ * containers share the units, so fewer than it needs are warned about.
+ */
+function TemplatePlacement({ value, onChange, environmentId, template }: {
+  value: PlacementValue; onChange: (value: PlacementValue) => void; environmentId?: string; template: TemplateInfo;
+}) {
+  const available = usePlacement(environmentId);
+  return available.data?.managed
+    ? <PlacementFields value={value} onChange={onChange} available={available} perContainer
+        recommendedUnits={template.recommended_units} containers={template.containers} />
+    : null;
 }

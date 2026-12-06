@@ -213,6 +213,7 @@ function EnvironmentContents({ projectId, environment, onCloned, services, loadi
   </div>;
 
   const totals = summary.data?.totals;
+  const shared = summary.data?.limits_shared === true;
   return <div className="env-contents" role="tabpanel" aria-label={`${environment.name} environment`}>
     <div className="section-head">
       <h3 className="section-title">Running in {environment.name}</h3>
@@ -225,8 +226,8 @@ function EnvironmentContents({ projectId, environment, onCloned, services, loadi
       {totals.failed > 0 && <> · <span className="badge failed">{totals.failed} failed</span></>}
       {totals.deploying > 0 && <> · <span className="badge running">{totals.deploying} deploying</span></>}
       {totals.not_deployed > 0 && <> · {totals.not_deployed} not deployed</>}
-      {' · '}per-container limits add up to {formatMemory(totals.memory_mb)} ({plural(totals.memory_units, 'unit')} of 128 MiB){totals.cpu_millis > 0 && <>, {formatCpu(totals.cpu_millis)}</>}
-      {' '}(one container each; a service with more containers can use its limit in every one)
+      {' · '}{shared ? 'reserved' : 'per-container limits add up to'} {formatMemory(totals.memory_mb)} ({plural(totals.memory_units, 'unit')} of 128 MiB){totals.cpu_millis > 0 && <>, {formatCpu(totals.cpu_millis)}</>}
+      {' '}{shared ? '(each service\u2019s limit is shared by its containers)' : '(one container each; a service with more containers can use its limit in every one)'}
       {totals.unlimited > 0 && <> · {totals.unlimited} without a memory limit</>}
     </p>}
     {!services && loading && <p className="state">Loading…</p>}
@@ -237,7 +238,7 @@ function EnvironmentContents({ projectId, environment, onCloned, services, loadi
     </div>}
     {apps.length > 0 && <table className="stack-narrow services-overview" aria-label={`Services in ${environment.name}`}>
       <thead><tr><th>Service</th><th>Type</th><th>Last deployment</th><th>Containers</th><th>Resources</th><th>Domains</th><th>Server</th></tr></thead>
-      <tbody>{apps.map((s) => <ServiceRow key={s.id} service={s} summary={summary.data?.services.find((x) => x.id === s.id)}
+      <tbody>{apps.map((s) => <ServiceRow key={s.id} service={s} shared={shared} summary={summary.data?.services.find((x) => x.id === s.id)}
         server={serverName(s.server_id)} onOpen={() => onOpenService(s.id)} />)}</tbody>
     </table>}
     {dbs.length > 0 && <>
@@ -331,7 +332,12 @@ function EnvironmentActions({ projectId, environment, onDone, onCloned }: {
 type ServiceSummary = EnvironmentSummary['services'][number];
 
 /** One service of an environment, with what its detail page would otherwise have to be opened for. */
-function ServiceRow({ service, summary, server, onOpen }: { service: ComposeProject; summary?: ServiceSummary; server: string; onOpen: () => void }) {
+function ServiceRow({ service, summary, shared, server, onOpen }: {
+  service: ComposeProject; summary?: ServiceSummary;
+  /** The limit is the whole service's, shared by its containers (reseller model). */
+  shared: boolean;
+  server: string; onOpen: () => void;
+}) {
   const isStatic = service.source.kind === 'static';
   const status = summary?.status ?? service.status;
   // Live container state still comes from the agent of the service's server.
@@ -359,7 +365,7 @@ function ServiceRow({ service, summary, server, onOpen }: { service: ComposeProj
       : <><span className={`badge ${up === all ? 'succeeded' : 'failed'}`}>{up}/{all} running</span>
         <div className="small muted wrap-anywhere">{[...new Set(containers.data.map((c) => c.name))].join(', ')}</div></>}</td>
     <td data-label="Resources" className="small">{isStatic ? <span className="muted">—</span>
-      : summary?.memory_mb ? <>{formatMemory(summary.memory_mb)} per container{summary.cpu_millis ? <> · {formatCpu(summary.cpu_millis)}</> : null}
+      : summary?.memory_mb ? <>{formatMemory(summary.memory_mb)} {shared ? 'for the service, shared by its containers' : 'per container'}{summary.cpu_millis ? <> · {formatCpu(summary.cpu_millis)}</> : null}
         {summary.limit_source === 'spec' && <div className="muted">from its spec</div>}</>
       : <span className="muted">{summary ? 'no limit' : '…'}</span>}</td>
     <td data-label="Domains">{!summary ? <span className="small muted">…</span>

@@ -173,7 +173,7 @@ function Settings({ settings, onSaved }: { settings: BillingSettings; onSaved: (
           <span className="small muted">one unit = 128 MiB memory + this much CPU</span></label>
         <label>Default units of a new service<input required type="number" min={1} max={512} aria-label="Default units" value={units} onChange={(e) => setUnits(Number(e.target.value))} /></label>
       </div>
-      <p className="hint">Changing the currency or its decimals relabels recorded amounts; it converts nothing. Set them before the first customer is billed. The CPU share applies to reservations made or changed afterwards.</p>
+      <p className="hint">Set the currency and its decimals before the first plan or customer: once usage, a fee, a payment or a plan is recorded, they cannot change (stored amounts are not converted, and a changed scale would add them up wrongly). The CPU share applies to reservations made or changed afterwards.</p>
       <ErrorLine error={action.error} />
       {saved && <p className="state" role="status">Saved.</p>}
       <button className="action" disabled={action.busy}>Save</button>

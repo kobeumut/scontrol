@@ -375,13 +375,15 @@ pub(crate) async fn create(
         check_github_app_link(&state, &body.source, link).await?;
     }
     // One insert carries the server and the reservation, so the quota,
-    // pool and capacity rules judge the row as it will be.
+    // pool and capacity rules judge the row as it will be. The service is
+    // owned by the account that pays for it (the project's owner), never
+    // by an admin or helper who creates it on that account's behalf.
     let project = db::compose_projects::create_allocated(
         &state.db,
         Uuid::new_v4(),
         &body.name,
         &body.slug,
-        user.id,
+        account.id,
         body.environment_id,
         &body.source,
         &placed,

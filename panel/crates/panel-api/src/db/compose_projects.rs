@@ -70,6 +70,7 @@ struct DeploymentRecord {
     error_message: Option<String>,
     rollback_of: Option<Uuid>,
     rollback_available: bool,
+    image_override: Option<String>,
 }
 
 impl DeploymentRecord {
@@ -87,6 +88,7 @@ impl DeploymentRecord {
             error_message: self.error_message,
             rollback_of: self.rollback_of,
             rollback_available: self.rollback_available,
+            image_override: self.image_override,
         })
     }
 }
@@ -378,7 +380,8 @@ pub async fn enqueue_deployment_in(
            VALUES ($1, $2, 'queued', $3, $4, $5, $6)
            RETURNING id, project_id, status, log_path, trigger, commit_sha, queued_at,
                      started_at, finished_at, error_message, rollback_of,
-                     (status = 'succeeded' AND snapshot IS NOT NULL AND release_retained) AS "rollback_available!""#,
+                     (status = 'succeeded' AND snapshot IS NOT NULL AND release_retained) AS "rollback_available!",
+                  image_override"#,
         id,
         project_id,
         log_path,
@@ -718,7 +721,8 @@ pub async fn find_deployment(
         DeploymentRecord,
         r#"SELECT id, project_id, status, log_path, trigger, commit_sha, queued_at, started_at,
                   finished_at, error_message, rollback_of,
-                  (status = 'succeeded' AND snapshot IS NOT NULL AND release_retained) AS "rollback_available!"
+                  (status = 'succeeded' AND snapshot IS NOT NULL AND release_retained) AS "rollback_available!",
+                  image_override
            FROM compose_deployments WHERE id = $1 AND project_id = $2"#,
         id,
         project_id,
@@ -736,7 +740,8 @@ pub async fn list_deployments(
         DeploymentRecord,
         r#"SELECT id, project_id, status, log_path, trigger, commit_sha, queued_at, started_at,
                   finished_at, error_message, rollback_of,
-                  (status = 'succeeded' AND snapshot IS NOT NULL AND release_retained) AS "rollback_available!"
+                  (status = 'succeeded' AND snapshot IS NOT NULL AND release_retained) AS "rollback_available!",
+                  image_override
            FROM compose_deployments WHERE project_id = $1
            ORDER BY queued_at DESC LIMIT 100"#,
         project_id,
@@ -948,7 +953,8 @@ pub async fn find_queued_deployment(
         DeploymentRecord,
         r#"SELECT id, project_id, status, log_path, trigger, commit_sha, queued_at, started_at,
                   finished_at, error_message, rollback_of,
-                  (status = 'succeeded' AND snapshot IS NOT NULL AND release_retained) AS "rollback_available!"
+                  (status = 'succeeded' AND snapshot IS NOT NULL AND release_retained) AS "rollback_available!",
+                  image_override
            FROM compose_deployments
            WHERE project_id = $1 AND status = 'queued'
            ORDER BY queued_at LIMIT 1"#,
@@ -968,7 +974,8 @@ pub async fn find_queued_deployment_in(
         DeploymentRecord,
         r#"SELECT id, project_id, status, log_path, trigger, commit_sha, queued_at, started_at,
                   finished_at, error_message, rollback_of,
-                  (status = 'succeeded' AND snapshot IS NOT NULL AND release_retained) AS "rollback_available!"
+                  (status = 'succeeded' AND snapshot IS NOT NULL AND release_retained) AS "rollback_available!",
+                  image_override
            FROM compose_deployments
            WHERE project_id = $1 AND status = 'queued'
            ORDER BY queued_at LIMIT 1"#,

@@ -45,6 +45,11 @@ struct TemplateView {
     description: String,
     category: String,
     suggested_domain: Option<SuggestedDomain>,
+    /// Containers the application runs (one per Compose service).
+    containers: usize,
+    /// Units (128 MiB each) the whole application should get at least;
+    /// for an account with a plan they are shared by all its containers.
+    recommended_units: u32,
     /// Values the user may set; everything else is generated at install.
     inputs: Vec<InputField>,
     /// Names of variables generated at install (values are never shown).
@@ -59,6 +64,8 @@ fn view(template: &Template) -> TemplateView {
         description: meta.description.clone(),
         category: meta.category.clone(),
         suggested_domain: meta.suggested_domain.clone(),
+        containers: template.container_count(),
+        recommended_units: meta.recommended_units,
         inputs: meta
             .variables
             .iter()
@@ -200,12 +207,13 @@ async fn install(
         None => db::projects::default_environment(&state.db, user.id).await?,
     };
     let mut tx = state.db.begin().await?;
+    // Owned by the account that pays for it, whoever installs it.
     let mut project = db::compose_projects::create_in(
         &mut tx,
         Uuid::new_v4(),
         &body.name,
         &body.slug,
-        user.id,
+        account.id,
         environment_id,
         &source,
         &placed,

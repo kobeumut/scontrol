@@ -613,6 +613,13 @@ pub async fn handle_event(
         u32::try_from(active).unwrap_or(u32::MAX),
         limit,
     );
+    // A suspended account (or one whose reseller is suspended) gets no new
+    // deployment from a pull request either, exactly as from a push, a
+    // token or a hand: the event is answered with the refusal and nothing
+    // of the preview changes.
+    if matches!(plan, PreviewPlan::Create | PreviewPlan::Redeploy) {
+        crate::services::deploy_queue::refuse_suspended_owner(db, parent.id).await?;
+    }
     let preview_project = match (&plan, &existing) {
         (PreviewPlan::Create, _) => {
             if db::compose_projects::domain_in_use(db, &host).await? {

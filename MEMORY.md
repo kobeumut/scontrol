@@ -182,6 +182,16 @@ Durable project context that is not obvious from the code. Read it together with
 - **A server is in at most one pool; pools never move services (2026-12-06).** A server without a capacity is not bounded and is compared by service count as before. Removing a server from a pool, closing a pool to a reseller, or lowering a capacity or quota below what is in use only refuses growth.
 - **Not done on purpose:** payment providers, invoices with tax, proration, a per-reseller unit cap inside a pool (the pool's capacity is the bound), moving a customer to another reseller, disk and traffic metering, and deleting an account together with its services from the Customers screen (the admin's Users screen can, with `delete_resources`).
 
+## Audit fixes of the reseller model (GENE-271)
+
+- **A service's owner is the owner of its project, kept by a trigger (decided 2026-12-06).** `compose_projects.owner_user_id` used to be whoever sent the create request; an admin or a reseller helping in a customer's project became the owner, so deleting the helper tore the customer's services down and the customer's holdings looked empty. Migration 0027 backfills the column from the project and `trg_sync_compose_project_owner` overwrites every insert and update with the project owner. The allocation and billing triggers already read the owner through the project, so this changes nothing for metering.
+  - How to apply: never write `owner_user_id` from the principal on a service; pass the paying account (`services::allocation::paying_account`) and let the trigger confirm it. A test that wants a service to belong to a user moves the *project*.
+- **The currency and its decimals are fixed once anything is recorded (2026-12-06).** Stored amounts are not rescaled (micros per unit-hour, minor units for fees and credits), so a change after the first usage row, fee, credit or plan would misstate every statement. `PUT /api/billing/settings` answers 409; `cpu_millis_per_unit` and `default_units` stay changeable.
+- **A reseller's customer keeps its plan while it runs services (2026-12-06).** Without a plan the customer's usage is billed at nothing while the reseller still pays wholesale for it. `plan_id: null` is refused with 409 until the services are gone; closing the account with everything it runs (`delete_resources=true`) is the way out, and the Customers screen asks for the username before doing it.
+- **Placement reads the plan of the environment's owner, not the caller's (2026-12-06).** `GET /api/pools/available?environment_id=` answers with the owner's plan, units in use and whether the owner is blocked, so an admin or reseller creating a service in a customer's project sees the quota the server will apply. The defaults are clamped to it, so the form never offers more than the plan allows.
+- **Templates say what they need (2026-12-06).** Each template carries `recommended_units` and its container count; a managed account's limit is shared by the containers, so an install below the recommendation is warned about, not refused.
+- **Still out of scope:** proration, tax, PDF invoices and archiving of billing rows; see `TASK.md`.
+
 ## Open Items
 
 The full list is in `TASK.md`. The largest open items as of 2026-11-03 (after D0):

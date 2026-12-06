@@ -2,7 +2,7 @@ import { FormEvent, useState } from 'react';
 import {
   api, DATABASE_ENGINE_LABELS, DatabaseEngine, DatabaseService, Deployment, formatTime, isActive, Project, useApi,
 } from './api';
-import { EMPTY_PLACEMENT, PlacementFields, placementFields } from './Placement';
+import { EMPTY_PLACEMENT, PlacementFields, placementFields, usePlacement } from './Placement';
 
 type EngineInfo = {
   engine: DatabaseEngine; versions: string[]; default_version: string; container_port: number; has_database_and_user: boolean;
@@ -73,6 +73,11 @@ function CreateForm({ engines, projects, initialEnvironmentId, onDone }: {
   const [username, setUsername] = useState('app');
   const [memory, setMemory] = useState('');
   const [place, setPlace] = useState(EMPTY_PLACEMENT);
+  // Placement follows the owner of the chosen environment. The free-form
+  // memory field exists only for an account without a plan, and only once
+  // that is known, so it does not show up and vanish while loading.
+  const available = usePlacement(environmentId || undefined);
+  const freeMemory = available.data !== undefined && !available.data.managed;
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
 
@@ -87,7 +92,7 @@ function CreateForm({ engines, projects, initialEnvironmentId, onDone }: {
           version: version || info?.default_version,
           database_name: info?.has_database_and_user === false ? undefined : database,
           username: info?.has_database_and_user === false ? undefined : username,
-          memory_limit_mb: memory && place.units === 0 ? Number(memory) : undefined,
+          memory_limit_mb: freeMemory && memory && place.units === 0 ? Number(memory) : undefined,
           environment_id: environmentId || undefined,
           ...placementFields(place),
         },
@@ -110,7 +115,7 @@ function CreateForm({ engines, projects, initialEnvironmentId, onDone }: {
         </select>
       </label>
       {/* An account with a plan chooses its memory in units below instead. */}
-      {place.units === 0 && <label>Memory limit (MiB) <span className="muted small">(optional)</span>
+      {freeMemory && <label>Memory limit (MiB) <span className="muted small">(optional)</span>
         <input type="number" min={64} value={memory} onChange={(e) => setMemory(e.target.value)} />
       </label>}
       <label>Project / environment<select value={environmentId} onChange={(e) => setEnvironmentId(e.target.value)}>
@@ -122,7 +127,7 @@ function CreateForm({ engines, projects, initialEnvironmentId, onDone }: {
         <label>Username<input required className="mono" pattern="[A-Za-z][A-Za-z0-9_]{0,62}" value={username} onChange={(e) => setUsername(e.target.value)} /></label>
       </>}
     </div>
-    <PlacementFields value={place} onChange={setPlace} memory="managed" />
+    <PlacementFields value={place} onChange={setPlace} available={available} memory="managed" />
     <p className="hint">The password{engine === 'mysql' || engine === 'mariadb' ? ' and the root password are' : ' is'} generated. The container port {info ? <span className="mono">{info.container_port}</span> : null} is published on <span className="mono">127.0.0.1</span> only.</p>
     {error && <p className="state error" role="alert">{error}</p>}
     <div className="toolbar">

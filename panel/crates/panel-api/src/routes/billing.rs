@@ -75,6 +75,16 @@ async fn update_settings(
         ));
     }
     let before = db::billing::settings(&state.db).await?;
+    // Usage is stored in micros and fees, credits and plan prices as minor
+    // units of the currency as it was then; a statement adds them up with
+    // the current scale. Once anything is recorded, the currency and its
+    // decimals stay what they were.
+    let rescales = before.currency != body.currency || before.minor_decimals != body.minor_decimals;
+    if rescales && db::billing::has_amounts(&state.db).await? {
+        return Err(ApiError::Conflict(
+            "the currency and its decimals cannot change once usage, fees, credits or plans are recorded; stored amounts are not rescaled".into(),
+        ));
+    }
     db::billing::update_settings(
         &state.db,
         &body.currency,
@@ -250,7 +260,18 @@ pub(crate) async fn summary(
     principal.require(Permission::BillingRead, Target::Global)?;
     let month = month_of(query.month.as_deref())?;
     let tenant = match principal.realm() {
-        Realm::All => query.reseller_id,
+        // An admin asks for a reseller's month: the account has to exist
+        // and be a reseller, or the answer would be a quiet, empty summary.
+        Realm::All => match query.reseller_id {
+            Some(id) => {
+                let reseller = db::accounts::load(&state.db, id)
+                    .await?
+                    .filter(|account| account.kind == AccountKind::Reseller)
+                    .ok_or_else(|| ApiError::NotFound("reseller not found".into()))?;
+                Some(reseller.id)
+            }
+            None => None,
+        },
         Realm::Tenant(tenant) => {
             if query.reseller_id.is_some_and(|id| Some(id) != tenant) {
                 return Err(ApiError::NotFound("reseller not found".into()));

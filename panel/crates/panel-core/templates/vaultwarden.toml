@@ -3,6 +3,7 @@ name = "Vaultwarden"
 description = "Bitwarden-compatible password manager server (SQLite). Browsers and apps need HTTPS, so bind a domain with HTTPS. The admin page stays off until you add an ADMIN_TOKEN variable."
 category = "security"
 compose = "vaultwarden.yml"
+recommended_units = 2
 suggested_domain = { service = "vaultwarden", port = 80 }
 
 [[variables]]

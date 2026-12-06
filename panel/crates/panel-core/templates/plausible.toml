@@ -3,6 +3,7 @@ name = "Plausible Analytics"
 description = "Privacy-friendly web analytics (Community Edition) with PostgreSQL and ClickHouse."
 category = "analytics"
 compose = "plausible.yml"
+recommended_units = 8
 suggested_domain = { service = "plausible", port = 8000 }
 
 [[variables]]

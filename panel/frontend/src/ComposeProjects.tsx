@@ -1,8 +1,8 @@
 import { FormEvent, RefObject, useEffect, useRef, useState } from 'react';
 import { RegistrySelect } from './Registries';
-import { EMPTY_PLACEMENT, PlacementFields, placementFields } from './Placement';
+import { EMPTY_PLACEMENT, PlacementFields, placementFields, usePlacement } from './Placement';
 import {
-  api, ApplicationBuild, ApplicationSpec, AvailablePools, BillingAccount, BUILD_TOOL_LABELS, BuildTool, ComposeProject, ComposeSource,
+  AccessMe, api, ApplicationBuild, ApplicationSpec, BUILD_TOOL_LABELS, BuildTool, ComposeProject, ComposeSource,
   DATABASE_ENGINE_LABELS,
   DeployToken, Deployment, DeploymentSnapshot, Domain, duration, formatTime, GitAccess, gitCheckout, GitHubApp, gitTransport, imageRepository, isActive, isGitHubHttps,
   formatCpu, formatMemory, formatMicros, HOURS_PER_MONTH, kindLabel, LOCAL_SERVER_ID, LogChunk, MAX_SERVICE_MEMORY_MB, parseTags, Project, RESOURCE_UNIT_MB, Server,
@@ -43,17 +43,20 @@ const toPairs = (rows: EnvRow[]) => rows.filter((r) => r.key.trim()).map((r) => 
  * database) across all projects. `buildTools` are the builders the agent
  * reports as installed; `undefined` while unknown.
  */
-export function ComposeProjects({ buildTools, initialOpenId, initialEnvironmentId, onOpenProject }: {
+export function ComposeProjects({ buildTools, initialOpenId, initialEnvironmentId, onOpenProject, me }: {
   buildTools?: BuildTool[];
   /** Service to show first, e.g. one picked on a project's page. */
   initialOpenId?: string;
   /** Opens the "new service" form aimed at this environment. */
   initialEnvironmentId?: string;
   onOpenProject?: (projectId: string) => void;
+  /** The signed-in account; under the reseller model the platform's registries and GitHub Apps are not offered. */
+  me?: AccessMe;
 }) {
   const [openId, setOpenId] = useState<string | null>(initialOpenId ?? null);
-  if (openId) return <ProjectDetail key={openId} id={openId} onBack={() => setOpenId(null)} onOpen={setOpenId} onOpenProject={onOpenProject} />;
-  return <ProjectList onOpen={setOpenId} buildTools={buildTools} initialEnvironmentId={initialEnvironmentId} />;
+  const managed = me?.managed === true;
+  if (openId) return <ProjectDetail key={openId} id={openId} managed={managed} onBack={() => setOpenId(null)} onOpen={setOpenId} onOpenProject={onOpenProject} />;
+  return <ProjectList onOpen={setOpenId} buildTools={buildTools} initialEnvironmentId={initialEnvironmentId} managed={managed} />;
 }
 
 /** `Project / environment` label of every environment, by environment id. */
@@ -63,8 +66,8 @@ function environmentLabels(projects?: Project[]): Map<string, string> {
   return labels;
 }
 
-function ProjectList({ onOpen, buildTools, initialEnvironmentId }: {
-  onOpen: (id: string) => void; buildTools?: BuildTool[]; initialEnvironmentId?: string;
+function ProjectList({ onOpen, buildTools, initialEnvironmentId, managed }: {
+  onOpen: (id: string) => void; buildTools?: BuildTool[]; initialEnvironmentId?: string; managed: boolean;
 }) {
   const projects = useApi<ComposeProject[]>('/compose-projects', 5000);
   const groups = useApi<Project[]>('/projects');
@@ -82,7 +85,7 @@ function ProjectList({ onOpen, buildTools, initialEnvironmentId }: {
       <button className="action" onClick={() => setCreating((c) => !c)}>{creating ? 'Close' : 'New service'}</button>
     </div>
     <p className="hint">Everything the panel deploys, across all projects: Compose projects (Git or raw), single-service applications (image, Dockerfile, or an automatic builder), static sites served by Nginx, and databases. Each one lives in an environment of a project.</p>
-    {creating && <CreateProjectForm projects={groups.data} buildTools={buildTools} initialEnvironmentId={initialEnvironmentId}
+    {creating && <CreateProjectForm projects={groups.data} buildTools={buildTools} initialEnvironmentId={initialEnvironmentId} managed={managed}
       onCreated={(id) => { setCreating(false); onOpen(id); }} />}
     {((groups.data?.length ?? 0) > 1 || allTags.length > 0) && <div className="toolbar">
       {(groups.data?.length ?? 0) > 1 && <label className="inline">Show<select aria-label="Filter by project" value={filter} onChange={(e) => setFilter(e.target.value)}>
@@ -113,8 +116,11 @@ function ProjectList({ onOpen, buildTools, initialEnvironmentId }: {
 
 const SAMPLE_COMPOSE = 'services:\n  web:\n    image: traefik/whoami:v1.10\n';
 
-function CreateProjectForm({ projects, buildTools, initialEnvironmentId, onCreated }: {
-  projects?: Project[]; buildTools?: BuildTool[]; initialEnvironmentId?: string; onCreated: (id: string) => void;
+function CreateProjectForm({ projects, buildTools, initialEnvironmentId, managed, onCreated }: {
+  projects?: Project[]; buildTools?: BuildTool[]; initialEnvironmentId?: string;
+  /** The signed-in account cannot use the platform's registries and GitHub Apps (the server refuses them with 403). */
+  managed: boolean;
+  onCreated: (id: string) => void;
 }) {
   const [name, setName] = useState('');
   // Empty: the owner's Default project, production environment.
@@ -142,7 +148,7 @@ function CreateProjectForm({ projects, buildTools, initialEnvironmentId, onCreat
   const action = useAction();
   const fromGit = kind !== 'raw' && kind !== 'image';
   const transport = fromGit ? gitTransport(repo.trim()) : null;
-  const canUseApp = fromGit && isGitHubHttps(repo);
+  const canUseApp = fromGit && isGitHubHttps(repo) && !managed;
   const useApp = canUseApp && githubApp !== '';
   // A private SSH repository needs its deploy key registered first, and the
   // key exists only once the project does.
@@ -242,8 +248,8 @@ function CreateProjectForm({ projects, buildTools, initialEnvironmentId, onCreat
       <p className="hint">GitHub: <span className="mono">x-access-token</span> with a fine-grained token. GitLab: <span className="mono">oauth2</span>. Gitea/Forgejo: your login name.</p>
     </fieldset>}
     {transport === 'ssh' && <p className="hint">SSH remote: after creating, generate the project deploy key under Git access, add it to the repository as a read-only deploy key, then deploy.</p>}
-    <RegistrySelect value={registryId} onChange={setRegistryId} />
-    {kind !== 'static' && <PlacementFields value={place} onChange={setPlace} perContainer={kind === 'git' || kind === 'raw'} />}
+    {!managed && <RegistrySelect value={registryId} onChange={setRegistryId} />}
+    {kind !== 'static' && <PlacementFields value={place} onChange={setPlace} environmentId={environmentId || undefined} perContainer={kind === 'git' || kind === 'raw'} />}
     <fieldset><legend>Service variables (write-only)</legend>
       <p className="hint">Inherited from the project and environment; set here to override them for this service only.</p>
       <EnvEditor rows={env} onChange={setEnv} /></fieldset>
@@ -402,8 +408,8 @@ function SourceSummary({ source }: { source: ComposeSource }) {
     {' · '}{limits}</>;
 }
 
-function ProjectDetail({ id, onBack, onOpen, onOpenProject }: {
-  id: string; onBack: () => void; onOpen: (id: string) => void; onOpenProject?: (projectId: string) => void;
+function ProjectDetail({ id, managed, onBack, onOpen, onOpenProject }: {
+  id: string; managed: boolean; onBack: () => void; onOpen: (id: string) => void; onOpenProject?: (projectId: string) => void;
 }) {
   const project = useApi<ComposeProject>(`/compose-projects/${id}`, 3000);
   const groups = useApi<Project[]>('/projects');
@@ -488,9 +494,9 @@ function ProjectDetail({ id, onBack, onOpen, onOpenProject }: {
       <LayeredVariables path={`/compose-projects/${id}/variables`} layer="service" title="Variables"
         hint="Write-only. Merged at each deployment: project → environment → this service, the most specific value wins. Stored values are never shown again." />
       {!isStatic && <SharedNetworkPanel key={id} projectId={id} />}
-      <RegistryPanel projectId={id} />
+      {!managed && <RegistryPanel projectId={id} />}
       {project.data.source.kind !== 'database' && <DeployTokens projectId={id} source={project.data.source} />}
-      {gitCheckout(project.data.source) && <GitAccessPanel projectId={id} />}
+      {gitCheckout(project.data.source) && <GitAccessPanel projectId={id} managed={managed} />}
       {gitCheckout(project.data.source) && <Webhook projectId={id} />}
       {gitCheckout(project.data.source) && <Previews projectId={id} onOpenProject={onOpen} />}
       </div>
@@ -549,10 +555,10 @@ function Resources({ project, onSaved }: { project: ComposeProject; onSaved: (de
   const limits = project.resource_limits ?? null;
   const specLimits = project.source.kind === 'application' || project.source.kind === 'database'
     ? { memory: project.source.memory_limit_mb, cpu: project.source.cpu_limit_millis } : null;
-  // An account under a plan pays per unit: its CPU follows the units and the limit cannot be removed.
-  const available = useApi<AvailablePools>('/pools/available');
+  // An account under a plan pays per unit: its CPU follows the units and the
+  // limit cannot be removed. The plan is the project owner's, whoever looks.
+  const available = usePlacement(project.environment_id);
   const managed = available.data?.managed === true;
-  const account = useApi<BillingAccount>(managed ? '/billing/account' : null);
   const [units, setUnits] = useState(Math.max(1, Math.round((limits?.memory_mb ?? 512) / RESOURCE_UNIT_MB)));
   const [cpu, setCpu] = useState(limits?.cpu_millis ?? 500);
   const [redeploy, setRedeploy] = useState(true);
@@ -560,16 +566,16 @@ function Resources({ project, onSaved }: { project: ComposeProject; onSaved: (de
   const memory = units * RESOURCE_UNIT_MB;
   const unitCpu = Math.min(64000, Math.max(100, units * (available.data?.cpu_millis_per_unit ?? 100)));
   const price = available.data?.pools.find((p) => p.servers.some((s) => s.id === project.server_id))?.unit_price_micros
-    ?? account.data?.plan?.unit_price_micros ?? 0;
+    ?? available.data?.plan?.unit_price_micros ?? 0;
   const currentUnits = (limits?.memory_mb ?? 0) / RESOURCE_UNIT_MB;
-  const plan = account.data?.plan;
-  const left = plan && account.data ? plan.max_units - account.data.usage.units + currentUnits : undefined;
+  const plan = available.data?.plan;
+  const left = plan ? plan.max_units - plan.units_used + currentUnits : undefined;
   const save = (event: FormEvent) => {
     event.preventDefault();
     action.run(async () => {
       const result = await api<{ project: ComposeProject; deployment: Deployment | null }>(`/compose-projects/${project.id}/resources`,
         { method: 'PUT', body: { memory_mb: memory, cpu_millis: managed ? undefined : cpu, redeploy } });
-      account.reload();
+      available.reload();
       onSaved(result.deployment ?? undefined);
     });
   };
@@ -765,7 +771,8 @@ function DeploymentTable({ projectId, deployments, selectedId, onSelect, onChang
     <table><thead><tr><th>Queued</th><th>Trigger</th><th>Commit</th><th>Duration</th><th>Status</th><th /></tr></thead><tbody>
       {deployments.slice(0, 10).map((d) => <tr key={d.id} className={d.id === selectedId ? 'selected-row clickable' : 'clickable'} onClick={() => onSelect(d.id)}>
         <td>{formatTime(d.queued_at)}</td>
-        <td>{d.trigger}{d.rollback_of && <span className="mono muted"> → {d.rollback_of.slice(0, 8)}</span>}</td>
+        <td>{d.trigger}{d.rollback_of && <span className="mono muted"> → {d.rollback_of.slice(0, 8)}</span>}
+          {d.image_override && <div className="mono small muted wrap-anywhere" title="Image this deployment ran instead of the service's own">image {d.image_override}</div>}</td>
         <td className="mono">{d.commit_sha?.slice(0, 8) ?? '—'}</td>
         <td>{duration(d.started_at, d.finished_at)}</td>
         <td><span className={`badge ${d.status}`}>{d.status}</span></td>
@@ -1051,7 +1058,7 @@ function RegistryPanel({ projectId }: { projectId: string }) {
   </>;
 }
 
-function GitAccessPanel({ projectId }: { projectId: string }) {
+function GitAccessPanel({ projectId, managed }: { projectId: string; managed: boolean }) {
   const base = `/compose-projects/${projectId}/git-access`;
   const access = useApi<GitAccess>(base);
   const [username, setUsername] = useState('x-access-token');
@@ -1099,7 +1106,7 @@ function GitAccessPanel({ projectId }: { projectId: string }) {
         {data.deploy_public_key && <button className="ghost danger" disabled={action.busy} onClick={removeKey}>Remove</button>}
       </div>
     </div>}
-    {data?.transport === 'https' && data.host === 'github.com' && <form className="card" onSubmit={linkApp}>
+    {data?.transport === 'https' && data.host === 'github.com' && !managed && <form className="card" onSubmit={linkApp}>
       {data.github_app
         ? <p className="hint">Deployments mint a short-lived, read-only token from GitHub App <strong>{data.github_app.name}</strong> (App ID {data.github_app.app_id}, installation <span className="mono">{data.github_app.installation_id}</span>). It takes precedence over a saved token.</p>
         : <p className="hint">Link a GitHub App installation to deploy with a one-hour token minted per deployment instead of a long-lived token.</p>}

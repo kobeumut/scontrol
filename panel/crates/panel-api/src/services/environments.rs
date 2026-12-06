@@ -107,20 +107,57 @@ pub fn public_message(error: &ApiError) -> String {
     }
 }
 
-/// Runs `action` on every service of the environment at once, each on its
-/// own server, and reports per service.
+/// How many services of one environment are acted on at once on the same
+/// server; servers are worked in parallel with each other.
+const LIFECYCLE_PER_SERVER: usize = 4;
+
+/// Runs `action` on every service of the environment, each on its own
+/// server, and reports per service. At most [`LIFECYCLE_PER_SERVER`]
+/// services of a server are in flight at once, so a large environment
+/// cannot flood an agent. The work runs on its own task: a client that
+/// goes away mid-way does not cancel it, so every service's status is
+/// still recorded.
 pub async fn run_lifecycle(
     state: &AppState,
     environment_id: Uuid,
     action: LifecycleAction,
 ) -> ApiResult<LifecycleReport> {
+    use futures::StreamExt;
+
     let services = services_of(state, environment_id).await?;
-    let results = futures::future::join_all(
-        services
+    let mut by_server: HashMap<Uuid, Vec<ComposeProject>> = HashMap::new();
+    for service in services {
+        by_server
+            .entry(service.server_id)
+            .or_default()
+            .push(service);
+    }
+    let state = state.clone();
+    let worker = tokio::spawn(async move {
+        let per_server = by_server.into_values().map(|services| {
+            let state = state.clone();
+            async move {
+                futures::stream::iter(services)
+                    .map(|service| {
+                        let state = state.clone();
+                        async move { act_on_service(&state, service, action).await }
+                    })
+                    .buffer_unordered(LIFECYCLE_PER_SERVER)
+                    .collect::<Vec<_>>()
+                    .await
+            }
+        });
+        let mut results: Vec<ServiceActionResult> = futures::future::join_all(per_server)
+            .await
             .into_iter()
-            .map(|service| act_on_service(state, service, action)),
-    )
-    .await;
+            .flatten()
+            .collect();
+        results.sort_by(|a, b| a.name.cmp(&b.name).then(a.slug.cmp(&b.slug)));
+        results
+    });
+    let results = worker
+        .await
+        .map_err(|e| ApiError::Internal(anyhow::anyhow!("environment action task: {e}")))?;
     let count = |o: ActionOutcome| results.iter().filter(|r| r.outcome == o).count();
     Ok(LifecycleReport {
         action,
@@ -310,6 +347,11 @@ pub struct EnvironmentSummary {
     pub environment: Environment,
     pub services: Vec<ServiceSummary>,
     pub totals: SummaryTotals,
+    /// The project's owner is under the reseller model: a service's limits
+    /// are the whole service's, split among its containers, and `memory_mb`
+    /// of a service is what it reserves in total. Otherwise every container
+    /// gets the limit.
+    pub limits_shared: bool,
 }
 
 /// The limits a service's containers run under, and where they come from.
@@ -340,6 +382,8 @@ pub fn effective_limits(service: &ComposeProject) -> (Option<u32>, Option<u32>, 
 /// one environment, in one answer.
 pub async fn summary(state: &AppState, environment: Environment) -> ApiResult<EnvironmentSummary> {
     let services = services_of(state, environment.id).await?;
+    let limits_shared =
+        crate::services::deploy_queue::paid_by_managed_account(&state.db, environment.id).await?;
     let ids: Vec<Uuid> = services.iter().map(|s| s.id).collect();
     let servers: HashMap<Uuid, String> = db::servers::list(&state.db)
         .await?
@@ -449,6 +493,7 @@ pub async fn summary(state: &AppState, environment: Environment) -> ApiResult<En
         environment,
         services: summaries,
         totals,
+        limits_shared,
     })
 }
 
