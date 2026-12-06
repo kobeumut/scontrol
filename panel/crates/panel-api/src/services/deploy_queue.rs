@@ -114,6 +114,7 @@ impl DeployQueue {
         deploy_token_id: Uuid,
         image: Option<&str>,
     ) -> ApiResult<DeploymentInfo> {
+        refuse_suspended_owner(db, project_id).await?;
         let id = Uuid::new_v4();
         let log_path = format!("agent://compose/{project_slug}/logs/{id}.log");
         let deployment = db::compose_projects::enqueue_token_deployment(
@@ -175,6 +176,7 @@ impl DeployQueue {
         trigger: &str,
         rollback_of: Option<Uuid>,
     ) -> ApiResult<DeploymentInfo> {
+        refuse_suspended_owner(db, project_id).await?;
         let id = Uuid::new_v4();
         let log_path = format!("agent://compose/{project_slug}/logs/{id}.log");
         let deployment = db::compose_projects::enqueue_deployment(
@@ -438,6 +440,13 @@ async fn execute(
     let project_limits = project
         .resource_limits
         .filter(|_| !matches!(project.source, ComposeSource::Static(_)));
+    // For an account under the reseller model the limits are what it
+    // reserved, pays for and is allowed by its plan: the whole service gets
+    // them, split among its containers. Other accounts keep a limit per
+    // container.
+    let limits_shared = paid_by_managed_account(db, project.environment_id)
+        .await
+        .map_err(|e| CoreError::External(format!("loading the service's account: {e}")))?;
     let shared_network = shared_network_for(db, &project, preview.is_some())
         .await
         .map_err(|e| CoreError::External(format!("loading network settings: {e}")))?;
@@ -466,7 +475,19 @@ async fn execute(
             rollback,
             // A preview runs under its settings' limits; any other service
             // under its own vertical-scaling limits, if it has any.
-            resource_limits: preview.as_ref().map(|p| p.limits).or(project_limits),
+            // A preview never runs with more than its row reserved when it
+            // was created (what its server and its owner's quota count).
+            resource_limits: preview
+                .as_ref()
+                .map(|p| match project_limits {
+                    Some(reserved) => panel_core::previews::ResourceLimits {
+                        memory_mb: p.limits.memory_mb.min(reserved.memory_mb),
+                        cpu_millis: p.limits.cpu_millis.min(reserved.cpu_millis),
+                    },
+                    None => p.limits,
+                })
+                .or(project_limits),
+            limits_shared,
             ephemeral: preview.is_some(),
             shared_network,
         })
@@ -586,6 +607,43 @@ fn truncate(message: &str, max: usize) -> &str {
         Some((index, _)) => &message[..index],
         None => message,
     }
+}
+
+/// A suspended account (or one whose reseller is suspended) keeps what
+/// runs, but nothing new is deployed for it: not by a webhook, a deploy
+/// token, a rollback, or someone else's hand.
+async fn refuse_suspended_owner(db: &PgPool, project_id: Uuid) -> ApiResult<()> {
+    let suspended: Option<bool> = sqlx::query_scalar(
+        "SELECT (u.suspended_at IS NOT NULL
+                 OR COALESCE(p.account_kind = 'reseller' AND p.suspended_at IS NOT NULL, FALSE))
+                AND NOT u.is_admin
+         FROM compose_projects c
+         JOIN environments e ON e.id = c.environment_id
+         JOIN projects pr ON pr.id = e.project_id
+         JOIN users u ON u.id = pr.owner_user_id
+         LEFT JOIN users p ON p.id = u.parent_user_id
+         WHERE c.id = $1",
+    )
+    .bind(project_id)
+    .fetch_optional(db)
+    .await?;
+    if suspended == Some(true) {
+        return Err(ApiError::Conflict(
+            "the account that owns this service is suspended".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether the owner of the environment's project is under the reseller
+/// model (a reseller, a reseller's customer, or a plan holder).
+async fn paid_by_managed_account(db: &PgPool, environment_id: Uuid) -> sqlx::Result<bool> {
+    let Some(owner) = crate::db::accounts::owner_of_environment(db, environment_id).await? else {
+        return Ok(false);
+    };
+    Ok(crate::db::accounts::load(db, owner)
+        .await?
+        .is_some_and(|account| account.is_managed()))
 }
 
 /// The environment network a deployment attaches to: always for database
@@ -742,6 +800,85 @@ mod tests {
         let sent = sent.last().expect("a deployment reached the agent");
         assert_eq!(sent.resource_limits, Some(limits));
         assert!(!sent.ephemeral, "limits do not make a service temporary");
+        assert!(
+            !sent.limits_shared,
+            "an account without a plan keeps a limit per container"
+        );
+    }
+
+    /// A plan holder's limits are its reservation: the agent is told to
+    /// split them among the containers instead of giving them to each.
+    #[tokio::test]
+    async fn a_plan_holders_limits_are_sent_as_one_shared_reservation() {
+        let _serial = QUEUE_TESTS.lock().await;
+        let pool = test_pool().await;
+        let owner = crate::test_support::user(&pool, false).await;
+        let (server, pool_id, plan) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let name = format!("q{}", &Uuid::new_v4().simple().to_string()[..12]);
+        for statement in [
+            "INSERT INTO server_pools (id, name) VALUES ($2, $4)",
+            "INSERT INTO servers (id, name, transport, address, status, docker, pool_id)
+             VALUES ($1, $4, 'ssh_socket', '/run/scontrol/remote/q.sock', 'online', TRUE, $2)",
+            "INSERT INTO plans (id, name, max_units, max_services, max_projects)
+             VALUES ($3, $4, 8, 5, 5)",
+            "INSERT INTO plan_pools (plan_id, pool_id) VALUES ($3, $2)",
+        ] {
+            sqlx::query(statement)
+                .bind(server)
+                .bind(pool_id)
+                .bind(plan)
+                .bind(&name)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query("UPDATE users SET plan_id = $2 WHERE id = $1")
+            .bind(owner.id)
+            .bind(plan)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let project = compose_projects::create_allocated(
+            &pool,
+            Uuid::new_v4(),
+            "Test",
+            &name,
+            owner.id,
+            None,
+            &ComposeSource::Raw {
+                compose_yaml: "services:\n  web:\n    image: nginx\n  db:\n    image: postgres"
+                    .into(),
+            },
+            &compose_projects::Allocation {
+                server_id: server,
+                memory_mb: Some(512),
+                cpu_millis: None,
+            },
+        )
+        .await
+        .unwrap();
+        // The database rule gave the units their CPU share (4 x 100).
+        let reserved = project.resource_limits.expect("a reservation");
+        assert_eq!((reserved.memory_mb, reserved.cpu_millis), (512, 400));
+        let queue = DeployQueue::new();
+        queue
+            .enqueue(&pool, project.id, &project.slug, false, "manual")
+            .await
+            .unwrap();
+        let claimed = claim_for(&pool, project.id).await.expect("job");
+        let agent = MockAdapter::new();
+        run_job(
+            &pool,
+            &agent,
+            &test_secrets(),
+            &test_support::github_apps(),
+            claimed,
+        )
+        .await;
+        let sent = agent.deploys.lock().unwrap();
+        let sent = sent.last().expect("a deployment reached the agent");
+        assert_eq!(sent.resource_limits, Some(reserved));
+        assert!(sent.limits_shared);
     }
 
     #[tokio::test]

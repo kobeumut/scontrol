@@ -433,6 +433,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_silent_agent_does_not_hold_up_the_other_checks() {
+        // This test asks every server in the shared database and marks
+        // those without an agent offline; tests that place services on
+        // their own online servers wait for it.
+        let _status = crate::test_support::SERVER_STATUS.write().await;
         use panel_core::adapters::mock::MockAdapter;
         let pool = crate::test_support::test_pool().await;
         let dir = std::env::temp_dir().join(format!("scontrol-silent-{}", Uuid::new_v4().simple()));

@@ -106,6 +106,19 @@ struct InstallBody {
     inputs: BTreeMap<String, String>,
     #[serde(default = "default_true")]
     deploy: bool,
+    /// Place the service in this pool (see `GET /api/pools/available`).
+    #[serde(default)]
+    pool_id: Option<Uuid>,
+    /// Place the service on this server (of a pool the account may use).
+    #[serde(default)]
+    server_id: Option<Uuid>,
+    #[serde(default)]
+    auto_place: bool,
+    /// Memory to reserve in MiB, a multiple of 128 (one resource unit). For
+    /// an account with a plan it is the whole service's, split among the
+    /// template's containers; otherwise it limits each container.
+    #[serde(default)]
+    memory_mb: Option<u32>,
 }
 
 fn default_true() -> bool {
@@ -167,7 +180,21 @@ async fn install(
     let source = ComposeSource::Raw {
         compose_yaml: template.compose_yaml.clone(),
     };
-    let server_id = super::compose_projects::place(&state, None, false, &source).await?;
+    let account =
+        crate::services::allocation::paying_account(&state.db, body.environment_id, user.id)
+            .await?;
+    let placed = crate::services::allocation::plan(
+        &state.db,
+        &account,
+        &source,
+        crate::services::allocation::Wish {
+            pool_id: body.pool_id,
+            server_id: body.server_id,
+            auto_place: body.auto_place,
+            memory_mb: body.memory_mb,
+        },
+    )
+    .await?;
     let environment_id = match body.environment_id {
         Some(id) => id,
         None => db::projects::default_environment(&state.db, user.id).await?,
@@ -181,6 +208,7 @@ async fn install(
         user.id,
         environment_id,
         &source,
+        &placed,
     )
     .await
     .map_err(|e| {
@@ -194,13 +222,11 @@ async fn install(
             ApiError::Internal(e)
         }
     })?;
-    sqlx::query("UPDATE compose_projects SET server_id = $1, template_id = $2 WHERE id = $3")
-        .bind(server_id)
+    sqlx::query("UPDATE compose_projects SET template_id = $1 WHERE id = $2")
         .bind(&template.meta.id)
         .bind(project.id)
         .execute(&mut *tx)
         .await?;
-    project.server_id = server_id;
     project.template_id = Some(template.meta.id.clone());
     // No worker may see a partially initialized service on the wrong host.
     env_layers::replace_in(

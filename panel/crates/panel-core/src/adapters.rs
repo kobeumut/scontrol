@@ -181,6 +181,14 @@ pub struct DeployComposeProjectParams {
     /// PID cap is added only for `ephemeral` (preview) projects.
     #[serde(default)]
     pub resource_limits: Option<crate::previews::ResourceLimits>,
+    /// `resource_limits` is the whole reservation of the service, not a
+    /// limit per container: the agent splits it equally among the Compose
+    /// services (see `ResourceLimits::split`) and refuses a file that asks
+    /// for more than one container per service. Set for accounts whose
+    /// reserved units are a quota and a price (the reseller model), so a
+    /// Compose file cannot use more than was reserved by adding containers.
+    #[serde(default)]
+    pub limits_shared: bool,
     /// A temporary project (pull request preview): its named volumes are
     /// removed together with the project instead of surviving it.
     #[serde(default)]

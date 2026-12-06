@@ -148,3 +148,8 @@ td.actions .link:disabled { cursor:not-allowed; }
 .env-actions { margin: 0.25rem 0 0.75rem; }
 .env-actions ul { margin: 0.25rem 0 0; padding-left: 1.25rem; }
 .api-example { white-space:pre-wrap; overflow-wrap:anywhere; margin:4px 0 0; }
+/* Quotas, and a label with its control on one line (Usage & billing). */
+.quota { display:flex; flex-direction:column; gap:4px; } .quota progress { width:100%; height:8px; accent-color:var(--ink); }
+label.inline { display:flex; align-items:center; gap:8px; white-space:nowrap; } label.inline input, label.inline select { width:auto; }
+fieldset > .grid2, fieldset > .grid3 { margin-bottom:10px; }
+

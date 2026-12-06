@@ -24,8 +24,35 @@ pub enum ApiError {
     Internal(#[from] anyhow::Error),
 }
 
+/// The message of a rule the database enforces for every code path: the
+/// quota, pool, capacity and account rules of migration 0026 raise SQLSTATE
+/// `SC4xx` with a message that is safe to show.
+pub fn allocation_refusal(error: &sqlx::Error) -> Option<String> {
+    let error = error.as_database_error()?;
+    error
+        .code()
+        .is_some_and(|code| code.starts_with("SC4"))
+        .then(|| error.message().to_string())
+}
+
+impl ApiError {
+    fn refusal(&self) -> Option<String> {
+        match self {
+            ApiError::Db(error) => allocation_refusal(error),
+            ApiError::Internal(error) => error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<sqlx::Error>())
+                .and_then(allocation_refusal),
+            _ => None,
+        }
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if let Some(message) = self.refusal() {
+            return (StatusCode::CONFLICT, Json(json!({ "error": message }))).into_response();
+        }
         let (status, message) = match &self {
             ApiError::Core(CoreError::Validation(m)) => (StatusCode::BAD_REQUEST, m.clone()),
             ApiError::Core(CoreError::NotFound(m)) => (StatusCode::NOT_FOUND, m.clone()),

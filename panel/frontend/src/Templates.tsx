@@ -1,5 +1,6 @@
 import { FormEvent, useState } from 'react';
-import { api, ComposeProject, Deployment, Project, TemplateInfo, useApi } from './api';
+import { api, AvailablePools, ComposeProject, Deployment, Project, TemplateInfo, useApi } from './api';
+import { EMPTY_PLACEMENT, PlacementFields, placementFields, PlacementValue } from './Placement';
 import { ErrorLine, StateView, useAction } from './ui';
 
 type Installed = { project: ComposeProject; deployment: Deployment | null; suggested_domain: TemplateInfo['suggested_domain'] };
@@ -21,6 +22,7 @@ export function Templates({ initialEnvironmentId, onOpenService }: {
   const [slug, setSlug] = useState('');
   const [inputs, setInputs] = useState<Record<string, string>>({});
   const [done, setDone] = useState<Installed>();
+  const [place, setPlace] = useState(EMPTY_PLACEMENT);
   const action = useAction();
 
   const choose = (template: TemplateInfo) => {
@@ -31,9 +33,11 @@ export function Templates({ initialEnvironmentId, onOpenService }: {
   const install = (event: FormEvent) => {
     event.preventDefault();
     if (!chosen) return;
+    const fields = placementFields(place);
     action.run(async () => {
       const result = await api<Installed>(`/templates/${chosen.id}/install`, {
-        method: 'POST', body: { name: name.trim(), slug, inputs, environment_id: environmentId || undefined },
+        method: 'POST',
+        body: { name: name.trim(), slug, inputs, environment_id: environmentId || undefined, ...fields },
       });
       setDone(result);
     });
@@ -66,6 +70,7 @@ export function Templates({ initialEnvironmentId, onOpenService }: {
       {chosen.inputs.map((input) => <label key={input.name}>{input.label}
         <input required value={inputs[input.name] ?? ''} onChange={(e) => setInputs({ ...inputs, [input.name]: e.target.value })} />
       </label>)}
+      <TemplatePlacement value={place} onChange={setPlace} />
       {chosen.generated.length > 0 && <p className="hint">Generated at install: <span className="mono">{chosen.generated.join(', ')}</span></p>}
       <button className="action" disabled={action.busy}>{action.busy ? 'Installing…' : 'Install and deploy'}</button>
       <ErrorLine error={action.error} />
@@ -76,4 +81,10 @@ export function Templates({ initialEnvironmentId, onOpenService }: {
       {onOpenService && <> <button className="link" onClick={() => onOpenService(done.project.id)}>Open {done.project.name}</button></>}
     </p>}
   </section>;
+}
+
+/** Templates are placed automatically; only an account with a plan chooses a size and pool. */
+function TemplatePlacement({ value, onChange }: { value: PlacementValue; onChange: (value: PlacementValue) => void }) {
+  const available = useApi<AvailablePools>('/pools/available');
+  return available.data?.managed ? <PlacementFields value={value} onChange={onChange} perContainer /> : null;
 }

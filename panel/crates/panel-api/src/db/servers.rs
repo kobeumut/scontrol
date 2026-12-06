@@ -56,10 +56,40 @@ pub struct Server {
     pub last_seen_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
     pub service_count: i64,
+    /// The pool the server is in, if any (`db::pools`).
+    pub pool_id: Option<Uuid>,
+    /// What the server offers; `None` = not bounded.
+    pub capacity_memory_mb: Option<i32>,
+    pub capacity_cpu_millis: Option<i32>,
+    /// Reservations may add up to this share of the capacity (100–1000).
+    pub overcommit_percent: i32,
+    /// Sum of the limits of the services placed here.
+    pub reserved_memory_mb: i64,
+    pub reserved_cpu_millis: i64,
     pub created_at: DateTime<Utc>,
 }
 
 impl Server {
+    /// Memory that may be reserved in total, with overcommit; `None` when
+    /// the server has no capacity set.
+    pub fn reservable_memory_mb(&self) -> Option<i64> {
+        self.capacity_memory_mb
+            .map(|mb| i64::from(mb) * i64::from(self.overcommit_percent) / 100)
+    }
+
+    pub fn reservable_cpu_millis(&self) -> Option<i64> {
+        self.capacity_cpu_millis
+            .map(|cpu| i64::from(cpu) * i64::from(self.overcommit_percent) / 100)
+    }
+
+    /// Whole resource units still free; `None` when not bounded.
+    pub fn free_units(&self) -> Option<i64> {
+        self.reservable_memory_mb().map(|total| {
+            (total - self.reserved_memory_mb).max(0)
+                / i64::from(panel_core::resources::RESOURCE_UNIT_MB)
+        })
+    }
+
     /// Fingerprints an agent may present: the current certificate and, until
     /// the rotation window closes, the previous one.
     pub fn accepted_fingerprints(&self, now: DateTime<Utc>) -> Vec<String> {
@@ -115,6 +145,12 @@ struct ServerRecord {
     last_seen_at: Option<DateTime<Utc>>,
     last_error: Option<String>,
     service_count: i64,
+    pool_id: Option<Uuid>,
+    capacity_memory_mb: Option<i32>,
+    capacity_cpu_millis: Option<i32>,
+    overcommit_percent: i32,
+    reserved_memory_mb: i64,
+    reserved_cpu_millis: i64,
     created_at: DateTime<Utc>,
 }
 
@@ -142,6 +178,12 @@ impl From<ServerRecord> for Server {
             last_seen_at: r.last_seen_at,
             last_error: r.last_error,
             service_count: r.service_count,
+            pool_id: r.pool_id,
+            capacity_memory_mb: r.capacity_memory_mb,
+            capacity_cpu_millis: r.capacity_cpu_millis,
+            overcommit_percent: r.overcommit_percent,
+            reserved_memory_mb: r.reserved_memory_mb,
+            reserved_cpu_millis: r.reserved_cpu_millis,
             created_at: r.created_at,
         }
     }
@@ -152,6 +194,11 @@ const SELECT: &str = "SELECT s.id, s.name, s.transport, s.address, s.cert_finger
         s.draining, s.max_services, s.status, s.docker, s.agent_version, s.last_seen_at,
         s.last_error,
         (SELECT COUNT(*) FROM compose_projects c WHERE c.server_id = s.id) AS service_count,
+        s.pool_id, s.capacity_memory_mb, s.capacity_cpu_millis, s.overcommit_percent,
+        (SELECT COALESCE(SUM(c.memory_mb), 0)::BIGINT FROM compose_projects c
+          WHERE c.server_id = s.id) AS reserved_memory_mb,
+        (SELECT COALESCE(SUM(c.cpu_millis), 0)::BIGINT FROM compose_projects c
+          WHERE c.server_id = s.id) AS reserved_cpu_millis,
         s.created_at
      FROM servers s";
 
@@ -264,6 +311,28 @@ pub async fn update_settings(
     Ok(())
 }
 
+/// Sets what the server offers to reservations (`None` = not bounded).
+pub async fn update_capacity(
+    pool: &PgPool,
+    id: Uuid,
+    capacity_memory_mb: Option<i32>,
+    capacity_cpu_millis: Option<i32>,
+    overcommit_percent: i32,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE servers SET capacity_memory_mb = $2, capacity_cpu_millis = $3,
+             overcommit_percent = $4, updated_at = now()
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(capacity_memory_mb)
+    .bind(capacity_cpu_millis)
+    .bind(overcommit_percent)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 pub async fn record_check(
     pool: &PgPool,
     id: Uuid,
@@ -307,15 +376,6 @@ pub async fn server_of_service(pool: &PgPool, service_id: Uuid) -> sqlx::Result<
         .bind(service_id)
         .fetch_optional(pool)
         .await
-}
-
-pub async fn place_service(pool: &PgPool, service_id: Uuid, server_id: Uuid) -> sqlx::Result<()> {
-    sqlx::query("UPDATE compose_projects SET server_id = $2 WHERE id = $1")
-        .bind(service_id)
-        .bind(server_id)
-        .execute(pool)
-        .await?;
-    Ok(())
 }
 
 /// One sealed PKI item (`ca` or `panel_client`).

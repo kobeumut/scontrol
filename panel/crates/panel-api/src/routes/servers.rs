@@ -316,6 +316,37 @@ struct UpdateBody {
     draining: bool,
     #[serde(default)]
     max_services: Option<i32>,
+    /// What the server offers to reservations, when given together (an
+    /// older client that sends none of them changes nothing). `null`
+    /// capacities mean "not bounded".
+    #[serde(default)]
+    capacity: Option<CapacityBody>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CapacityBody {
+    /// Memory in MiB (at least 128).
+    capacity_memory_mb: Option<i32>,
+    /// CPU in thousandths of a core (at least 100).
+    capacity_cpu_millis: Option<i32>,
+    /// Share of the capacity that may be reserved, 100..=1000.
+    overcommit_percent: i32,
+}
+
+fn validate_resources(capacity: &CapacityBody) -> ApiResult<()> {
+    let memory_ok = capacity
+        .capacity_memory_mb
+        .is_none_or(|mb| (128..=16_777_216).contains(&mb));
+    let cpu_ok = capacity
+        .capacity_cpu_millis
+        .is_none_or(|cpu| (100..=4_096_000).contains(&cpu));
+    if !memory_ok || !cpu_ok || !(100..=1000).contains(&capacity.overcommit_percent) {
+        return Err(ApiError::BadRequest(
+            "capacity_memory_mb is 128..=16777216, capacity_cpu_millis 100..=4096000, overcommit_percent 100..=1000".into(),
+        ));
+    }
+    Ok(())
 }
 
 async fn update(
@@ -335,15 +366,37 @@ async fn update(
         validate_name(&body.name)?;
     }
     validate_capacity(body.max_services)?;
+    if let Some(capacity) = &body.capacity {
+        validate_resources(capacity)?;
+    }
     db::servers::update_settings(&state.db, id, &body.name, body.draining, body.max_services)
         .await
         .map_err(|e| conflict_on_unique(e, "a server with this name exists"))?;
+    if let Some(capacity) = &body.capacity {
+        // Lowering a capacity below what is reserved moves nothing: the
+        // server just takes no new reservation until there is room again.
+        db::servers::update_capacity(
+            &state.db,
+            id,
+            capacity.capacity_memory_mb,
+            capacity.capacity_cpu_millis,
+            capacity.overcommit_percent,
+        )
+        .await?;
+    }
     audit(
         &state,
         &principal,
         "update_server",
         &body.name,
-        serde_json::json!({ "server_id": id, "draining": body.draining, "max_services": body.max_services }),
+        serde_json::json!({
+            "server_id": id,
+            "draining": body.draining,
+            "max_services": body.max_services,
+            "capacity_memory_mb": body.capacity.as_ref().map(|c| c.capacity_memory_mb),
+            "capacity_cpu_millis": body.capacity.as_ref().map(|c| c.capacity_cpu_millis),
+            "overcommit_percent": body.capacity.as_ref().map(|c| c.overcommit_percent),
+        }),
     )
     .await;
     Ok(Json(find(&state, id).await?))

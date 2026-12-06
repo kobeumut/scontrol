@@ -4,7 +4,7 @@
 //! host names, counts, status classes, latency, bytes). Cleanup settings
 //! and runs are admin-only.
 
-use crate::auth::{AdminUser, AuthUser};
+use crate::auth::{AdminUser, HostUser};
 use crate::db;
 use crate::db::observability::{
     CleanupRun, CleanupSettings, CursorStatus, HostTotals, SeriesPoint,
@@ -60,7 +60,7 @@ fn step_minutes(hours: u32) -> i32 {
 }
 
 async fn requests(
-    AuthUser(_): AuthUser,
+    HostUser(_): HostUser,
     State(state): State<AppState>,
     Query(q): Query<RangeQuery>,
 ) -> ApiResult<Json<RequestStats>> {

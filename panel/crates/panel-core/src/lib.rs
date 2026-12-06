@@ -5,6 +5,7 @@
 pub mod adapters;
 pub mod agent_client;
 pub mod agent_protocol;
+pub mod billing;
 pub mod database_services;
 pub mod error;
 pub mod metrics;

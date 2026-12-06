@@ -1,5 +1,5 @@
 import { FormEvent, useState } from 'react';
-import { api, formatTime, LOCAL_SERVER_ID, Server, useApi } from './api';
+import { api, formatMemory, formatTime, LOCAL_SERVER_ID, Pool, RESOURCE_UNIT_MB, Server, useApi } from './api';
 import { ErrorLine, StateView, useAction } from './ui';
 
 type Enrolled = { server: Server; certificate_pem: string | null; ca_pem: string | null };
@@ -16,6 +16,10 @@ export function Servers({ canManage }: { canManage: boolean }) {
   const [adding, setAdding] = useState(false);
   const [bundle, setBundle] = useState<{ title: string } & CertificateInfo>();
   const [rotating, setRotating] = useState<Server>();
+  const [sizing, setSizing] = useState<Server>();
+  // Pool names, for whoever may see pools (an admin).
+  const pools = useApi<Pool[]>(canManage ? '/pools' : null);
+  const poolName = (id: string | null) => (id ? pools.data?.find((p) => p.id === id)?.name : undefined);
   const action = useAction();
   const [message, setMessage] = useState<string>();
 
@@ -72,11 +76,12 @@ export function Servers({ canManage }: { canManage: boolean }) {
       if (info) setBundle({ title: `${rotating.name} (rotated)`, ...info });
     }} />}
     {bundle && <CertificateBundle {...bundle} onClose={() => setBundle(undefined)} />}
+    {sizing && <EditResources server={sizing} onDone={() => { setSizing(undefined); servers.reload(); }} />}
     <StateView state={servers} />
     <ErrorLine error={action.error} />
     {message && <p className="state" role="status">{message}</p>}
     {servers.data && <table><thead><tr>
-      <th>Name</th><th>Transport</th><th>Status</th><th>Services</th><th>Certificate</th><th />
+      <th>Name</th><th>Transport</th><th>Status</th><th>Services</th><th>Reserved</th><th>Certificate</th><th />
     </tr></thead><tbody>
       {servers.data.map((s) => <tr key={s.id}>
         <td><strong>{s.name}</strong>{s.draining && <> <span className="badge">draining</span></>}
@@ -87,6 +92,11 @@ export function Servers({ canManage }: { canManage: boolean }) {
           {s.last_error && <div className="small" style={{ color: 'var(--red)' }}>{s.last_error}</div>}
           {s.id !== LOCAL_SERVER_ID && <div className="small muted">seen {formatTime(s.last_seen_at)}</div>}</td>
         <td>{s.service_count}{s.max_services !== null ? ` / ${s.max_services}` : ''}</td>
+        <td className="small">{s.capacity_memory_mb === null
+          ? <>{formatMemory(s.reserved_memory_mb)} <span className="muted">· no capacity set</span></>
+          : <>{formatMemory(s.reserved_memory_mb)} of {formatMemory(Math.floor(s.capacity_memory_mb * s.overcommit_percent / 100))}
+            <div className="muted">{Math.max(0, Math.floor((s.capacity_memory_mb * s.overcommit_percent / 100 - s.reserved_memory_mb) / RESOURCE_UNIT_MB))} units free{s.overcommit_percent > 100 ? ` · ${s.overcommit_percent}% overcommit` : ''}</div></>}
+          {poolName(s.pool_id) && <div className="muted">pool {poolName(s.pool_id)}</div>}</td>
         <td className="small">{s.transport !== 'mtls' ? '—' : <>
           expires {formatTime(s.cert_expires_at)}
           {s.rotation_pending && <div><span className="badge running">rotation pending</span></div>}
@@ -96,6 +106,7 @@ export function Servers({ canManage }: { canManage: boolean }) {
           <button className="link" disabled={action.busy} onClick={() => check(s)}>check</button>
           {canManage && <button className="link" disabled={action.busy} onClick={() => toggleDrain(s)}>{s.draining ? 'undrain' : 'drain'}</button>}
           {canManage && <button className="link" disabled={action.busy} onClick={() => setCapacity(s)}>capacity</button>}
+          {canManage && <button className="link" disabled={action.busy} onClick={() => setSizing(s)}>resources</button>}
           {canManage && s.id !== LOCAL_SERVER_ID && <button className="link" disabled={action.busy} onClick={() => rename(s)}>rename</button>}
           {s.transport === 'mtls' && <button className="link" disabled={action.busy} onClick={() => showCertificate(s)}>certificate</button>}
           {canManage && s.transport === 'mtls' && <button className="link" disabled={action.busy} onClick={() => { setRotating(s); setBundle(undefined); }}>rotate</button>}
@@ -105,6 +116,49 @@ export function Servers({ canManage }: { canManage: boolean }) {
       </tr>)}
     </tbody></table>}
   </section>;
+}
+
+/** What a server offers to reservations: memory, CPU, and how far both may be overcommitted. */
+function EditResources({ server, onDone }: { server: Server; onDone: () => void }) {
+  const [memory, setMemory] = useState(server.capacity_memory_mb?.toString() ?? '');
+  const [cpu, setCpu] = useState(server.capacity_cpu_millis ? String(server.capacity_cpu_millis / 1000) : '');
+  const [overcommit, setOvercommit] = useState(server.overcommit_percent);
+  const action = useAction();
+  const submit = (event: FormEvent) => {
+    event.preventDefault();
+    const cores = cpu.trim() === '' ? null : Number(cpu);
+    if (cores !== null && !(cores >= 0.1)) { action.fail('CPU: a number of cores, at least 0.1.'); return; }
+    action.run(async () => {
+      await api(`/servers/${server.id}`, {
+        method: 'PUT',
+        body: {
+          name: server.name, draining: server.draining, max_services: server.max_services,
+          capacity: {
+            capacity_memory_mb: memory.trim() === '' ? null : Number(memory),
+            capacity_cpu_millis: cores === null ? null : Math.round(cores * 1000),
+            overcommit_percent: overcommit,
+          },
+        },
+      });
+      onDone();
+    });
+  };
+  const units = memory.trim() === '' ? null : Math.floor(Number(memory) * overcommit / 100 / RESOURCE_UNIT_MB);
+  return <form className="card" onSubmit={submit} aria-label={`Resources of ${server.name}`}>
+    <strong>What {server.name} offers</strong>
+    <p className="hint">Services reserve memory in units of {RESOURCE_UNIT_MB} MiB with a CPU share. Placement picks the server with the most free capacity and never reserves more than this. Leave a field empty for "not bounded". Lowering it below what is reserved moves nothing; the server just takes no new reservation.</p>
+    <div className="grid3">
+      <label>Memory for services (MiB)<input type="number" min={128} step={128} aria-label="Memory capacity" placeholder="not bounded" value={memory} onChange={(e) => setMemory(e.target.value)} /></label>
+      <label>CPU (cores)<input inputMode="decimal" aria-label="CPU capacity" placeholder="not bounded" value={cpu} onChange={(e) => setCpu(e.target.value)} /></label>
+      <label>Overcommit (%)<input required type="number" min={100} max={1000} step={10} aria-label="Overcommit" value={overcommit} onChange={(e) => setOvercommit(Number(e.target.value))} /></label>
+    </div>
+    {units !== null && <p className="hint" role="status">{units} units can be reserved in total; {formatMemory(server.reserved_memory_mb)} is reserved now.</p>}
+    <ErrorLine error={action.error} />
+    <div className="toolbar">
+      <button className="action" disabled={action.busy}>{action.busy ? 'Saving…' : 'Save resources'}</button>
+      <button type="button" className="ghost" onClick={onDone}>Cancel</button>
+    </div>
+  </form>;
 }
 
 function AddServer({ onDone }: { onDone: (enrolled?: Enrolled) => void }) {

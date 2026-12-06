@@ -4,6 +4,7 @@ pub mod password;
 pub mod session;
 pub mod totp;
 
+use crate::db::accounts::{Account, AccountKind, Realm};
 use crate::db::users::UserRow;
 use crate::error::ApiError;
 use crate::state::AppState;
@@ -11,7 +12,7 @@ use axum::async_trait;
 use axum::extract::{FromRef, FromRequestParts, RawPathParams};
 use axum::http::request::Parts;
 use axum_extra::extract::CookieJar;
-use panel_core::rbac::{Authority, GrantSet, Permission, Target};
+use panel_core::rbac::{self, Authority, Grant, GrantSet, Permission, Scope, Target};
 use std::marker::PhantomData;
 use uuid::Uuid;
 
@@ -22,6 +23,8 @@ use uuid::Uuid;
 #[derive(Clone)]
 pub struct Principal {
     pub user: UserRow,
+    /// Where the user sits in the admin → reseller → customer hierarchy.
+    pub account: Account,
     pub api_key_id: Option<Uuid>,
     pub authority: Authority,
 }
@@ -57,6 +60,17 @@ impl Principal {
         }
     }
 
+    /// Whose accounts, plans and usage this principal manages or sees: all
+    /// of them for an installation admin, otherwise only its own tenant
+    /// (a reseller and its customers, or the platform's own customers).
+    pub fn realm(&self) -> Realm {
+        if self.user.is_admin {
+            Realm::All
+        } else {
+            Realm::Tenant(self.account.tenant_id)
+        }
+    }
+
     async fn resolve(parts: &Parts, state: &AppState) -> Result<Principal, ApiError> {
         // A request that presents a bearer token is judged by it alone and
         // never falls back to a cookie.
@@ -79,12 +93,14 @@ impl Principal {
         let user = crate::db::users::find_session_user(&state.db, &session::hash_token(&token))
             .await?
             .ok_or(ApiError::Unauthorized)?;
+        let account = active_account(state, &user).await?;
         let authority = Authority {
-            user: user_grants(state, &user).await?,
+            user: user_grants(state, &user, &account).await?,
             key: None,
         };
         Ok(Principal {
             user,
+            account,
             api_key_id: None,
             authority,
         })
@@ -105,26 +121,102 @@ impl Principal {
         let user = crate::db::users::find_by_id(&state.db, key.user_id)
             .await?
             .ok_or(ApiError::Unauthorized)?;
+        let account = active_account(state, &user).await?;
         crate::db::api_keys::touch(&state.db, key.id).await.ok();
         let authority = Authority {
-            user: user_grants(state, &user).await?,
+            user: user_grants(state, &user, &account).await?,
             key: Some(GrantSet::new(key.grants)),
         };
         Ok(Principal {
             user,
+            account,
             api_key_id: Some(key.id),
             authority,
         })
     }
 }
 
-async fn user_grants(state: &AppState, user: &UserRow) -> Result<GrantSet, ApiError> {
+/// The user's account, unless it (or its reseller) is suspended: a
+/// suspended account has no session and no working API key.
+async fn active_account(state: &AppState, user: &UserRow) -> Result<Account, ApiError> {
+    let account = crate::db::accounts::load(&state.db, user.id)
+        .await?
+        .ok_or(ApiError::Unauthorized)?;
+    if account.suspended && !user.is_admin {
+        return Err(ApiError::Unauthorized);
+    }
+    Ok(account)
+}
+
+/// Everything `user` holds: its role bindings, confined to its tenant when
+/// it belongs to a reseller, plus what its place in the hierarchy gives it.
+///
+/// Tenant isolation lives here, in one place, for every route and MCP tool:
+/// a reseller never holds a grant that reaches a project outside its
+/// tenant, a reseller's customer none outside its own projects, and neither
+/// holds a global grant of a per-project permission or a platform-wide
+/// permission (servers, roles, settings).
+pub async fn user_grants(
+    state: &AppState,
+    user: &UserRow,
+    account: &Account,
+) -> Result<GrantSet, ApiError> {
     if user.is_admin {
         return Ok(GrantSet::superuser());
     }
-    Ok(GrantSet::new(
-        crate::db::rbac::user_grants(&state.db, user.id).await?,
-    ))
+    let mut grants = crate::db::rbac::user_grants(&state.db, user.id).await?;
+    let on_projects = |projects: &[Uuid], permissions: &[Permission]| -> Vec<Grant> {
+        projects
+            .iter()
+            .flat_map(|project_id| {
+                permissions.iter().map(|permission| Grant {
+                    permission: *permission,
+                    scope: Scope::Project {
+                        project_id: *project_id,
+                    },
+                })
+            })
+            .collect()
+    };
+    let globally = |permissions: &[Permission]| -> Vec<Grant> {
+        permissions
+            .iter()
+            .map(|permission| Grant {
+                permission: *permission,
+                scope: Scope::Global,
+            })
+            .collect()
+    };
+    if let Some(tenant) = account.tenant_id {
+        if account.kind == AccountKind::Reseller {
+            let projects = crate::db::accounts::tenant_project_ids(&state.db, tenant).await?;
+            grants = rbac::confine_to_tenant(grants, &projects);
+            grants.extend(globally(rbac::RESELLER_PERMISSIONS));
+            grants.extend(on_projects(&projects, rbac::RESELLER_PROJECT_PERMISSIONS));
+        } else {
+            // A customer's bindings end at its own projects: customers of
+            // one reseller are strangers to each other, so a role bound too
+            // widely reaches no sibling either.
+            // Nor does a binding make it a manager of its reseller's other
+            // customers and plans: inside a tenant only the reseller is.
+            let owned = crate::db::accounts::owned_project_ids(&state.db, user.id).await?;
+            grants = rbac::confine_to_tenant(grants, &owned);
+            grants.retain(|grant| {
+                !matches!(
+                    grant.permission,
+                    Permission::CustomersManage | Permission::PlansManage
+                )
+            });
+        }
+    }
+    if account.is_managed() {
+        let owned = crate::db::accounts::owned_project_ids(&state.db, user.id).await?;
+        grants.extend(on_projects(&owned, rbac::PROJECT_OWNER_PERMISSIONS));
+        if account.kind != AccountKind::Reseller {
+            grants.extend(globally(rbac::CUSTOMER_PERMISSIONS));
+        }
+    }
+    Ok(GrantSet::new(grants))
 }
 
 /// Any authenticated principal (session or API key). Resolved once per
@@ -153,7 +245,7 @@ impl Authenticated {
     /// `principal` with its user's grants read again, after a change to
     /// that user's bindings in the same request.
     pub async fn refresh(state: &AppState, principal: Principal) -> Result<Principal, ApiError> {
-        let user = user_grants(state, &principal.user).await?;
+        let user = user_grants(state, &principal.user, &principal.account).await?;
         Ok(Principal {
             authority: Authority {
                 user,
@@ -200,6 +292,30 @@ where
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let SessionUser(principal) = SessionUser::from_request_parts(parts, state).await?;
         Ok(AuthUser(principal.user))
+    }
+}
+
+/// A session user of the host-level surfaces from before projects (sites,
+/// their databases, cron jobs and certificates, request statistics). They
+/// run on the panel's own host outside every pool, quota and meter, so an
+/// account under the reseller model (a reseller, a reseller's customer, or
+/// anyone holding a plan) is refused.
+pub struct HostUser(pub UserRow);
+
+#[async_trait]
+impl<S> FromRequestParts<S> for HostUser
+where
+    AppState: FromRef<S>,
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let SessionUser(principal) = SessionUser::from_request_parts(parts, state).await?;
+        if principal.account.is_managed() {
+            return Err(ApiError::Forbidden);
+        }
+        Ok(HostUser(principal.user))
     }
 }
 
@@ -258,6 +374,10 @@ pub mod perm {
         ServersRead,
         ServersManage,
         AccessManage,
+        CustomersManage,
+        PlansManage,
+        BillingRead,
+        PoolsManage,
     );
 }
 

@@ -137,6 +137,12 @@ pub async fn http_receiver() -> (String, tokio::sync::mpsc::Receiver<(String, St
 pub static PKI_TESTS: once_cell::sync::Lazy<tokio::sync::Mutex<()>> =
     once_cell::sync::Lazy::new(|| tokio::sync::Mutex::new(()));
 
+/// Held for writing by the test that health-checks every server in the
+/// shared database (and so marks agent-less ones offline), for reading by
+/// tests that rely on their own servers staying `online`.
+pub static SERVER_STATUS: once_cell::sync::Lazy<tokio::sync::RwLock<()>> =
+    once_cell::sync::Lazy::new(|| tokio::sync::RwLock::new(()));
+
 /// Metrics tests share the global metric tables, so they run one at a time.
 pub static METRICS_TESTS: once_cell::sync::Lazy<tokio::sync::Mutex<()>> =
     once_cell::sync::Lazy::new(|| tokio::sync::Mutex::new(()));

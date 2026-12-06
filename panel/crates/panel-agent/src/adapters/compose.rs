@@ -334,6 +334,18 @@ async fn deploy_steps(
         }
         None => None,
     };
+    // A shared reservation is split among the services, one container each.
+    let limits = match (&params.resource_limits, params.limits_shared) {
+        (Some(total), true) => {
+            single_container_policy(&compose)?;
+            Some(
+                total
+                    .split(service_names.len())
+                    .map_err(CoreError::Validation)?,
+            )
+        }
+        (limits, _) => *limits,
+    };
     let override_body = if params.domains.is_empty()
         && params.resource_limits.is_none()
         && !params.ephemeral
@@ -345,7 +357,7 @@ async fn deploy_steps(
         let body = render_override(
             &params.domains,
             &service_names,
-            params.resource_limits.as_ref(),
+            limits.as_ref(),
             params.ephemeral,
             shared.as_ref(),
         )?;
@@ -1566,6 +1578,37 @@ async fn mark_ephemeral(root: &Path, ephemeral: bool) -> CoreResult<()> {
     Ok(())
 }
 
+/// With a shared reservation every Compose service runs exactly one
+/// container, so the equal split of the limits is the service's whole
+/// footprint. `scale`, `deploy.replicas` above one and `deploy.mode: global`
+/// would multiply it and are refused.
+fn single_container_policy(compose: &Yaml) -> CoreResult<()> {
+    let Some(services) = compose.get("services").and_then(Yaml::as_mapping) else {
+        return Ok(());
+    };
+    for (name, service) in services {
+        let name = name.as_str().unwrap_or("?");
+        let more_than_one = |value: Option<&Yaml>| match value {
+            None | Some(Yaml::Null) => false,
+            Some(value) => value.as_u64() != Some(1),
+        };
+        let deploy = service.get("deploy");
+        if more_than_one(service.get("scale"))
+            || more_than_one(deploy.and_then(|d| d.get("replicas")))
+            || deploy
+                .and_then(|d| d.get("mode"))
+                .and_then(Yaml::as_str)
+                .is_some_and(|mode| mode != "replicated")
+        {
+            return Err(CoreError::Validation(format!(
+                "service {name}: this account's services run one container per Compose service; \
+                 remove `scale`, `deploy.replicas` and `deploy.mode`"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Generates the override that publishes each bound container port on the
 /// loopback interface only, where the generated Nginx vhost reaches it, and
 /// (for ephemeral projects) caps every service's memory, CPU and PIDs. The
@@ -1586,7 +1629,9 @@ fn render_override(
 ) -> CoreResult<String> {
     let mut services = serde_yaml::Mapping::new();
     if let Some(limits) = limits {
-        limits.validate().map_err(CoreError::Validation)?;
+        // The request's limits were validated as a whole (`validate_deploy`);
+        // here they may be one container's share of a split reservation.
+        limits.validate_share().map_err(CoreError::Validation)?;
         for name in service_names {
             if !validate::is_valid_service_name(name) {
                 return Err(CoreError::Validation(format!(
@@ -4517,6 +4562,7 @@ mod tests {
             database,
             rollback: None,
             resource_limits: None,
+            limits_shared: false,
             ephemeral: false,
             shared_network: None,
         };
@@ -4583,6 +4629,7 @@ mod tests {
                 images,
             }),
             resource_limits: None,
+            limits_shared: false,
             ephemeral: false,
             shared_network: None,
         };
@@ -4703,6 +4750,47 @@ mod tests {
             yaml["services"]["api"]["ports"][0].as_str(),
             Some("127.0.0.1:40003:3000")
         );
+    }
+
+    #[test]
+    fn a_shared_reservation_allows_one_container_per_service_only() {
+        let ok: Yaml = serde_yaml::from_str(
+            "services:\n  web:\n    image: nginx\n    deploy:\n      replicas: 1\n  db:\n    image: postgres\n    scale: 1\n",
+        )
+        .unwrap();
+        single_container_policy(&ok).unwrap();
+        for bad in [
+            "services:\n  web:\n    image: nginx\n    scale: 3\n",
+            "services:\n  web:\n    image: nginx\n    deploy:\n      replicas: 2\n",
+            "services:\n  web:\n    image: nginx\n    deploy:\n      replicas: 0\n",
+            "services:\n  web:\n    image: nginx\n    deploy:\n      replicas: '${N}'\n",
+            "services:\n  web:\n    image: nginx\n    deploy:\n      mode: global\n",
+        ] {
+            let compose: Yaml = serde_yaml::from_str(bad).unwrap();
+            let error = single_container_policy(&compose).unwrap_err().to_string();
+            assert!(
+                error.contains("one container per Compose service"),
+                "{bad}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_split_reservation_is_rendered_per_container() {
+        let total = ResourceLimits {
+            memory_mb: 256,
+            cpu_millis: 200,
+        };
+        let share = total.split(4).unwrap();
+        let names: Vec<String> = ["a", "b", "c", "d"].iter().map(|s| s.to_string()).collect();
+        let rendered = render_override(&[], &names, Some(&share), false, None).unwrap();
+        let yaml: Yaml = serde_yaml::from_str(&rendered).unwrap();
+        for service in &names {
+            let svc = &yaml["services"][service.as_str()];
+            assert_eq!(svc["mem_limit"].as_str(), Some("64m"));
+            assert_eq!(svc["memswap_limit"].as_str(), Some("64m"));
+            assert_eq!(svc["cpus"].as_str(), Some("0.05"));
+        }
     }
 
     #[test]

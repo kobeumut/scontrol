@@ -1,11 +1,11 @@
 import { FormEvent, RefObject, useEffect, useRef, useState } from 'react';
 import { RegistrySelect } from './Registries';
-import { placement, ServerSelect } from './Servers';
+import { EMPTY_PLACEMENT, PlacementFields, placementFields } from './Placement';
 import {
-  api, ApplicationBuild, ApplicationSpec, BUILD_TOOL_LABELS, BuildTool, ComposeProject, ComposeSource,
+  api, ApplicationBuild, ApplicationSpec, AvailablePools, BillingAccount, BUILD_TOOL_LABELS, BuildTool, ComposeProject, ComposeSource,
   DATABASE_ENGINE_LABELS,
   DeployToken, Deployment, DeploymentSnapshot, Domain, duration, formatTime, GitAccess, gitCheckout, GitHubApp, gitTransport, imageRepository, isActive, isGitHubHttps,
-  formatCpu, formatMemory, kindLabel, LOCAL_SERVER_ID, LogChunk, MAX_SERVICE_MEMORY_MB, parseTags, Project, RESOURCE_UNIT_MB, Server,
+  formatCpu, formatMemory, formatMicros, HOURS_PER_MONTH, kindLabel, LOCAL_SERVER_ID, LogChunk, MAX_SERVICE_MEMORY_MB, parseTags, Project, RESOURCE_UNIT_MB, Server,
   RestartPolicy, ServiceInfo, sourceLabel, StaticSiteSpec, timeAgo, useApi,
 } from './api';
 import { ScheduledJobs } from './ScheduledJobs';
@@ -137,7 +137,7 @@ function CreateProjectForm({ projects, buildTools, initialEnvironmentId, onCreat
   const [tokenUser, setTokenUser] = useState('x-access-token');
   const [token, setToken] = useState('');
   const [registryId, setRegistryId] = useState('');
-  const [serverId, setServerId] = useState('');
+  const [place, setPlace] = useState(EMPTY_PLACEMENT);
   const [deployNow, setDeployNow] = useState<boolean>();
   const action = useAction();
   const fromGit = kind !== 'raw' && kind !== 'image';
@@ -181,7 +181,7 @@ function CreateProjectForm({ projects, buildTools, initialEnvironmentId, onCreat
         body: {
           name: name.trim(), slug: slug.trim(), environment_id: environmentId || undefined, source,
           environment: toPairs(env), git_credentials, github_app, deploy, registry_id: registryId || undefined,
-          ...placement(serverId),
+          ...(source.kind === 'static' ? {} : placementFields(place)),
         },
       });
       setToken('');
@@ -243,7 +243,7 @@ function CreateProjectForm({ projects, buildTools, initialEnvironmentId, onCreat
     </fieldset>}
     {transport === 'ssh' && <p className="hint">SSH remote: after creating, generate the project deploy key under Git access, add it to the repository as a read-only deploy key, then deploy.</p>}
     <RegistrySelect value={registryId} onChange={setRegistryId} />
-    <ServerSelect value={serverId} onChange={setServerId} />
+    {kind !== 'static' && <PlacementFields value={place} onChange={setPlace} perContainer={kind === 'git' || kind === 'raw'} />}
     <fieldset><legend>Service variables (write-only)</legend>
       <p className="hint">Inherited from the project and environment; set here to override them for this service only.</p>
       <EnvEditor rows={env} onChange={setEnv} /></fieldset>
@@ -549,16 +549,27 @@ function Resources({ project, onSaved }: { project: ComposeProject; onSaved: (de
   const limits = project.resource_limits ?? null;
   const specLimits = project.source.kind === 'application' || project.source.kind === 'database'
     ? { memory: project.source.memory_limit_mb, cpu: project.source.cpu_limit_millis } : null;
+  // An account under a plan pays per unit: its CPU follows the units and the limit cannot be removed.
+  const available = useApi<AvailablePools>('/pools/available');
+  const managed = available.data?.managed === true;
+  const account = useApi<BillingAccount>(managed ? '/billing/account' : null);
   const [units, setUnits] = useState(Math.max(1, Math.round((limits?.memory_mb ?? 512) / RESOURCE_UNIT_MB)));
   const [cpu, setCpu] = useState(limits?.cpu_millis ?? 500);
   const [redeploy, setRedeploy] = useState(true);
   const action = useAction();
   const memory = units * RESOURCE_UNIT_MB;
+  const unitCpu = Math.min(64000, Math.max(100, units * (available.data?.cpu_millis_per_unit ?? 100)));
+  const price = available.data?.pools.find((p) => p.servers.some((s) => s.id === project.server_id))?.unit_price_micros
+    ?? account.data?.plan?.unit_price_micros ?? 0;
+  const currentUnits = (limits?.memory_mb ?? 0) / RESOURCE_UNIT_MB;
+  const plan = account.data?.plan;
+  const left = plan && account.data ? plan.max_units - account.data.usage.units + currentUnits : undefined;
   const save = (event: FormEvent) => {
     event.preventDefault();
     action.run(async () => {
       const result = await api<{ project: ComposeProject; deployment: Deployment | null }>(`/compose-projects/${project.id}/resources`,
-        { method: 'PUT', body: { memory_mb: memory, cpu_millis: cpu, redeploy } });
+        { method: 'PUT', body: { memory_mb: memory, cpu_millis: managed ? undefined : cpu, redeploy } });
+      account.reload();
       onSaved(result.deployment ?? undefined);
     });
   };
@@ -570,29 +581,37 @@ function Resources({ project, onSaved }: { project: ComposeProject; onSaved: (de
   return <>
     <h3>Resources</h3>
     <p className="hint">{limits
-      ? <>Every container is limited to <strong>{formatMemory(limits.memory_mb)}</strong> ({limits.memory_mb / RESOURCE_UNIT_MB} × {RESOURCE_UNIT_MB} MiB, no swap) and <strong>{formatCpu(limits.cpu_millis)}</strong>.</>
+      ? <>{managed ? 'The service' : 'Every container'} is limited to <strong>{formatMemory(limits.memory_mb)}</strong> ({limits.memory_mb / RESOURCE_UNIT_MB} × {RESOURCE_UNIT_MB} MiB, no swap) and <strong>{formatCpu(limits.cpu_millis)}</strong>.</>
       : specLimits?.memory || specLimits?.cpu
         ? <>No panel limit; the {project.source.kind} settings limit it to {specLimits.memory ? formatMemory(specLimits.memory) : 'unlimited memory'}{specLimits.cpu ? `, ${formatCpu(specLimits.cpu)}` : ''}.</>
         : 'No limit: the containers may use what the server has.'}
-      {' '}The limits apply to each container of the service separately (a Compose file with an app and a database gets them twice), with no swap; changes apply on the next deployment.</p>
+      {' '}{managed
+        ? 'These are the units your plan counts and bills: the whole service gets them, split equally among its containers (one per Compose service), with no swap; changes apply on the next deployment.'
+        : 'The limits apply to each container of the service separately (a Compose file with an app and a database gets them twice), with no swap; changes apply on the next deployment.'}</p>
     <form className="card" onSubmit={save} aria-label="Resource limits">
       <div className="grid2">
-        <label>Memory per container ({formatMemory(memory)})
+        <label>{managed ? 'Memory' : 'Memory per container'} ({formatMemory(memory)})
           <input type="number" aria-label="Memory units" min={1} max={MAX_SERVICE_MEMORY_MB / RESOURCE_UNIT_MB} step={1} required value={units}
             onChange={(e) => setUnits(Math.max(1, Math.floor(Number(e.target.value) || 1)))} />
           <span className="small muted">units of {RESOURCE_UNIT_MB} MiB</span>
         </label>
-        <label>CPU per container (thousandths of a core)
+        {managed ? <p className="hint">CPU: <strong>{formatCpu(unitCpu)}</strong>, the share that comes with {units} {units === 1 ? 'unit' : 'units'}.</p>
+          : <label>CPU per container (thousandths of a core)
           <input type="number" aria-label="CPU millicores" min={100} max={64000} step={50} required value={cpu}
             onChange={(e) => setCpu(Number(e.target.value))} />
           <span className="small muted">{formatCpu(cpu)}</span>
-        </label>
+        </label>}
       </div>
+      {managed && available.data && <p className="hint" role="status" aria-label="Price preview">
+        {price > 0 ? <><strong>{formatMicros(price * units, available.data.currency)}</strong> per hour, about <strong>{formatMicros(price * units * HOURS_PER_MONTH, available.data.currency)}</strong> per month. </> : null}
+        {plan && left !== undefined && <>Plan {plan.name}: {left} of {plan.max_units} units available to this service.</>}
+      </p>}
+      {managed && left !== undefined && units > left && <p className="state error" role="alert">Quota full: this service can have at most {left} units under your plan.</p>}
       <label className="check"><input type="checkbox" checked={redeploy} onChange={(e) => setRedeploy(e.target.checked)} /> Redeploy now so the limits apply</label>
       <ErrorLine error={action.error} />
       <div className="toolbar">
         <button className="action" disabled={action.busy}>{action.busy ? 'Saving…' : 'Save limits'}</button>
-        {limits && <button type="button" className="ghost" disabled={action.busy} onClick={clear}>Remove limits</button>}
+        {limits && !managed && <button type="button" className="ghost" disabled={action.busy} onClick={clear}>Remove limits</button>}
       </div>
     </form>
   </>;

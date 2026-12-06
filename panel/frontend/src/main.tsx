@@ -12,6 +12,9 @@ import { Monitoring } from './Monitoring';
 import { Notifications } from './Notifications';
 import { Projects } from './Projects';
 import { Backups } from './Backups';
+import { Billing } from './Billing';
+import { Customers } from './Customers';
+import { Pools } from './Pools';
 import { Observability } from './Observability';
 import { Registries } from './Registries';
 import { Templates } from './Templates';
@@ -51,20 +54,34 @@ function Login({ onSignedIn }: { onSignedIn: () => void }) {
 }
 
 type Tab = 'projects' | 'services' | 'templates' | 'databases' | 'backups' | 'observability' | 'monitoring'
-  | 'sites' | 'registries' | 'github' | 'notifications' | 'servers' | 'access' | 'keys' | 'api' | 'account';
+  | 'sites' | 'registries' | 'github' | 'notifications' | 'servers' | 'access' | 'keys' | 'api' | 'account'
+  | 'customers' | 'billing' | 'pools';
+
+/**
+ * What an entry needs: a global permission, or `host` for the screens of the
+ * panel's own host and its shared settings, which an account under the
+ * reseller model (a reseller, its customers, plan holders) cannot use.
+ */
+type Need = 'servers' | 'access' | 'customers' | 'billing' | 'pools' | 'host';
 
 /** Sidebar sections; `needs` hides an entry the signed-in user cannot use. */
-const NAV: { heading: string; items: { id: Tab; label: string; needs?: 'servers' | 'access' }[] }[] = [
+const NAV: { heading: string; items: { id: Tab; label: string; needs?: Need }[] }[] = [
   { heading: 'Deploy', items: [
     { id: 'projects', label: 'Projects' }, { id: 'services', label: 'Services' },
     { id: 'templates', label: 'Templates' }, { id: 'databases', label: 'Databases' },
   ] },
-  { heading: 'Operate', items: [
-    { id: 'monitoring', label: 'Monitoring' }, { id: 'observability', label: 'Observability' }, { id: 'backups', label: 'Backups' },
+  { heading: 'Business', items: [
+    { id: 'customers', label: 'Customers', needs: 'customers' }, { id: 'billing', label: 'Usage & billing', needs: 'billing' },
+    { id: 'pools', label: 'Pools', needs: 'pools' },
   ] },
-  { heading: 'Hosting', items: [{ id: 'sites', label: 'Hosted sites' }] },
+  { heading: 'Operate', items: [
+    { id: 'monitoring', label: 'Monitoring', needs: 'host' }, { id: 'observability', label: 'Observability', needs: 'host' },
+    { id: 'backups', label: 'Backups', needs: 'host' },
+  ] },
+  { heading: 'Hosting', items: [{ id: 'sites', label: 'Hosted sites', needs: 'host' }] },
   { heading: 'Settings', items: [
-    { id: 'registries', label: 'Registries' }, { id: 'github', label: 'GitHub Apps' }, { id: 'notifications', label: 'Notifications' },
+    { id: 'registries', label: 'Registries', needs: 'host' }, { id: 'github', label: 'GitHub Apps', needs: 'host' },
+    { id: 'notifications', label: 'Notifications', needs: 'host' },
     { id: 'servers', label: 'Servers', needs: 'servers' }, { id: 'access', label: 'Access', needs: 'access' },
   ] },
   { heading: 'You', items: [{ id: 'keys', label: 'API keys' }, { id: 'api', label: 'API' }, { id: 'account', label: 'Account' }] },
@@ -96,8 +113,15 @@ function App() {
   const canSeeServers = holdsGlobally(access.data, 'servers:read');
   const canManageAccess = holdsGlobally(access.data, 'access:manage');
   const docker = health.data?.capabilities?.docker;
-  const allowed = (item: { needs?: 'servers' | 'access' }) =>
-    item.needs === 'servers' ? canSeeServers : item.needs === 'access' ? canManageAccess : true;
+  const managed = access.data?.managed === true;
+  const allowed = (item: { needs?: Need }) =>
+    item.needs === 'servers' ? canSeeServers
+      : item.needs === 'access' ? canManageAccess
+      : item.needs === 'customers' ? holdsGlobally(access.data, 'customers:manage')
+      : item.needs === 'billing' ? holdsGlobally(access.data, 'billing:read')
+      : item.needs === 'pools' ? holdsGlobally(access.data, 'pools:manage')
+      : item.needs === 'host' ? !managed
+      : true;
   const active: Tab = ALL_TABS.some((t) => t.id === requested && allowed(t)) ? requested : 'projects';
   const activeLabel = ALL_TABS.find((t) => t.id === active)?.label;
 
@@ -155,6 +179,9 @@ function App() {
             : active === 'account' ? <Account user={user} onChanged={me.reload} />
             : active === 'servers' ? <Servers canManage={holdsGlobally(access.data, 'servers:manage')} />
             : active === 'access' ? <>{user.is_admin && <Users currentUserId={user.id} onChanged={() => setUsersVersion((v) => v + 1)} />}<Access key={usersVersion} /></>
+            : active === 'customers' ? <Customers me={access.data} />
+            : active === 'billing' ? <Billing me={access.data} />
+            : active === 'pools' ? <Pools />
             : active === 'keys' ? <ApiKeys me={access.data} />
             : active === 'api' ? <ApiDocs onOpenKeys={() => go('keys')} />
             : active === 'observability' ? <Observability isAdmin={user.is_admin} docker={docker !== false} />

@@ -42,6 +42,11 @@ pub struct ResourceLimits {
     pub cpu_millis: u32,
 }
 
+/// Least memory one container of a split reservation may get.
+pub const MIN_SHARE_MEMORY_MB: u32 = 32;
+/// Least CPU one container of a split reservation may get.
+pub const MIN_SHARE_CPU_MILLIS: u32 = 20;
+
 impl Default for ResourceLimits {
     fn default() -> Self {
         Self {
@@ -60,6 +65,44 @@ impl ResourceLimits {
             return Err("CPU limit must be 100..=64000 millicores".into());
         }
         Ok(())
+    }
+
+    /// Bounds of one container's share of a split limit (see [`Self::split`]):
+    /// lower than [`Self::validate`] allows for a whole service, but still
+    /// something Docker accepts and a process can start in.
+    pub fn validate_share(&self) -> Result<(), String> {
+        if !(MIN_SHARE_MEMORY_MB..=65_536).contains(&self.memory_mb) {
+            return Err(format!(
+                "a container needs at least {MIN_SHARE_MEMORY_MB} MiB"
+            ));
+        }
+        if !(MIN_SHARE_CPU_MILLIS..=64_000).contains(&self.cpu_millis) {
+            return Err(format!(
+                "a container needs at least {MIN_SHARE_CPU_MILLIS} millicores"
+            ));
+        }
+        Ok(())
+    }
+
+    /// One container's equal share when these limits are the whole
+    /// reservation of a service with `containers` containers (rounded down,
+    /// so the shares never add up to more than the reservation). Fails when
+    /// a share would be too small to run anything.
+    pub fn split(&self, containers: usize) -> Result<ResourceLimits, String> {
+        let count = u32::try_from(containers.max(1)).map_err(|_| "too many containers")?;
+        let share = ResourceLimits {
+            memory_mb: self.memory_mb / count,
+            cpu_millis: self.cpu_millis / count,
+        };
+        share.validate_share().map_err(|_| {
+            format!(
+                "{} MiB and {} millicores are too little for {count} containers \
+                 (each needs at least {MIN_SHARE_MEMORY_MB} MiB and {MIN_SHARE_CPU_MILLIS} millicores); \
+                 give the service more memory",
+                self.memory_mb, self.cpu_millis
+            )
+        })?;
+        Ok(share)
     }
 
     /// `mem_limit` / `memswap_limit` value, e.g. `512m`.
@@ -415,6 +458,38 @@ mod tests {
         let mut traversal = event(PrAction::Opened, true);
         traversal.head_branch = "a/../../etc".into();
         assert!(traversal.validate().is_err());
+    }
+
+    #[test]
+    fn a_reservation_is_split_equally_and_never_exceeded() {
+        let total = ResourceLimits {
+            memory_mb: 512,
+            cpu_millis: 400,
+        };
+        assert_eq!(total.split(1).unwrap(), total);
+        assert_eq!(
+            total.split(2).unwrap(),
+            ResourceLimits {
+                memory_mb: 256,
+                cpu_millis: 200
+            }
+        );
+        // Rounded down: 3 x 170 MiB = 510 <= 512, 3 x 133 = 399 <= 400.
+        let third = total.split(3).unwrap();
+        assert_eq!((third.memory_mb, third.cpu_millis), (170, 133));
+        assert_eq!(third.cpus(), "0.133");
+        assert!(third.memory_mb * 3 <= total.memory_mb && third.cpu_millis * 3 <= total.cpu_millis);
+        // One unit (128 MiB, 100 millicores) runs up to four containers.
+        let unit = ResourceLimits {
+            memory_mb: 128,
+            cpu_millis: 100,
+        };
+        assert_eq!(unit.split(4).unwrap().memory_mb, 32);
+        let error = unit.split(5).unwrap_err();
+        assert!(error.contains("too little for 5 containers"), "{error}");
+        // A share may be below what a whole service may ask for.
+        assert!(unit.split(4).unwrap().validate().is_err());
+        assert!(unit.split(4).unwrap().validate_share().is_ok());
     }
 
     #[test]

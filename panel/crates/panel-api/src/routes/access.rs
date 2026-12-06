@@ -60,6 +60,11 @@ struct Me {
     username: String,
     superuser: bool,
     api_key: bool,
+    /// `admin`, `reseller`, or `customer`.
+    account_kind: crate::db::accounts::AccountKind,
+    /// Under the reseller model: a reseller, a reseller's customer, or a
+    /// plan holder. Services of such an account always reserve units.
+    managed: bool,
     grants: Vec<Grant>,
 }
 
@@ -75,6 +80,8 @@ async fn me(Authenticated(principal): Authenticated) -> Json<Me> {
         username: principal.username.clone(),
         superuser: principal.authority.user.superuser && principal.api_key_id.is_none(),
         api_key: principal.api_key_id.is_some(),
+        account_kind: principal.account.kind,
+        managed: principal.account.is_managed(),
         grants,
     })
 }

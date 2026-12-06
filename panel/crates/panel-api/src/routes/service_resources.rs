@@ -30,11 +30,15 @@ pub fn router() -> Router<AppState> {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ResourcesBody {
     /// Memory limit in MiB **per container** of the service (no swap), a
-    /// multiple of 128 (128..=65536). Omit together with `cpu_millis` to
-    /// remove the limits.
+    /// multiple of 128 (128..=65536): the units the service reserves on its
+    /// server, counts against its owner's plan, and is billed for. Omit
+    /// together with `cpu_millis` to remove the limits (not possible for an
+    /// account with a plan).
     #[serde(default)]
     memory_mb: Option<u32>,
     /// CPU limit per container, in thousandths of a CPU (100..=64000).
+    /// Omitted, or for an account with a plan always, it is the CPU share
+    /// of the memory's units.
     #[serde(default)]
     cpu_millis: Option<u32>,
     /// Queue a deployment so the limits apply now (also needs
@@ -51,20 +55,42 @@ pub(crate) struct ResourcesResponse {
     deployment: Option<DeploymentInfo>,
 }
 
-/// The requested limits: both values or neither.
-fn requested_limits(body: &ResourcesBody) -> ApiResult<Option<ResourceLimits>> {
+/// How the service's paying account shapes the request.
+#[derive(Debug, Clone, Copy)]
+struct Rules {
+    /// The account is under a plan or a reseller: a limit is mandatory and
+    /// the CPU always follows the units.
+    managed: bool,
+    /// CPU, in thousandths of a core, that comes with one unit.
+    cpu_millis_per_unit: u32,
+}
+
+/// The requested limits. Memory alone gets the CPU share of its units; for
+/// a managed account that share always applies and the limits cannot be
+/// removed.
+fn requested_limits(body: &ResourcesBody, rules: Rules) -> ApiResult<Option<ResourceLimits>> {
     match (body.memory_mb, body.cpu_millis) {
-        (Some(memory_mb), Some(cpu_millis)) => {
+        (Some(memory_mb), cpu_millis) => {
+            let share = panel_core::billing::cpu_millis_for_units(
+                panel_core::resources::memory_units(memory_mb),
+                rules.cpu_millis_per_unit,
+            );
             let limits = ResourceLimits {
                 memory_mb,
-                cpu_millis,
+                cpu_millis: match cpu_millis {
+                    Some(cpu_millis) if !rules.managed => cpu_millis,
+                    _ => share,
+                },
             };
             validate_service_resources(&limits).map_err(ApiError::BadRequest)?;
             Ok(Some(limits))
         }
+        (None, None) if rules.managed => Err(ApiError::BadRequest(
+            "a service of an account with a plan always has a memory limit".into(),
+        )),
         (None, None) => Ok(None),
-        _ => Err(ApiError::BadRequest(
-            "give memory_mb and cpu_millis together, or neither to remove the limits".into(),
+        (None, Some(_)) => Err(ApiError::BadRequest(
+            "give memory_mb (with or without cpu_millis), or neither to remove the limits".into(),
         )),
     }
 }
@@ -81,6 +107,7 @@ fn requested_limits(body: &ResourcesBody) -> ApiResult<Option<ResourceLimits>> {
     responses(
         (status = 200, description = "Updated service, and the deployment when `redeploy`", body = ResourcesResponse),
         (status = 400, description = "Memory not a multiple of 128 MiB, a value out of range, or a static site"),
+        (status = 409, description = "The plan's unit quota, the credit limit, or the server's capacity does not allow it"),
         (status = 403, description = "Missing services:update (and services:deploy with redeploy)"),
         (status = 404, description = "No such service"),
     ),
@@ -99,7 +126,20 @@ pub(crate) async fn update_resources(
     if body.redeploy {
         user.require(Permission::ServicesDeploy, service.target())?;
     }
-    let limits = requested_limits(&body)?;
+    let account = crate::services::allocation::paying_account(
+        &state.db,
+        Some(service.environment_id),
+        user.id,
+    )
+    .await?;
+    let settings = db::billing::settings(&state.db).await?;
+    let limits = requested_limits(
+        &body,
+        Rules {
+            managed: account.is_managed(),
+            cpu_millis_per_unit: u32::try_from(settings.cpu_millis_per_unit).unwrap_or(100),
+        },
+    )?;
     let project = db::compose_projects::find_by_id(&state.db, id)
         .await?
         .ok_or_else(|| ApiError::NotFound("service not found".into()))?;
@@ -173,19 +213,49 @@ mod tests {
         )));
     }
 
+    const FREE: Rules = Rules {
+        managed: false,
+        cpu_millis_per_unit: 100,
+    };
+    const MANAGED: Rules = Rules {
+        managed: true,
+        cpu_millis_per_unit: 250,
+    };
+
     #[test]
-    fn limits_come_together_in_whole_units() {
+    fn limits_come_in_whole_units() {
         assert_eq!(
-            requested_limits(&body(Some(256), Some(500))).unwrap(),
+            requested_limits(&body(Some(256), Some(500)), FREE).unwrap(),
             Some(ResourceLimits {
                 memory_mb: 256,
                 cpu_millis: 500
             })
         );
-        assert_eq!(requested_limits(&body(None, None)).unwrap(), None);
-        assert!(requested_limits(&body(Some(256), None)).is_err());
-        assert!(requested_limits(&body(None, Some(500))).is_err());
-        assert!(requested_limits(&body(Some(200), Some(500))).is_err());
-        assert!(requested_limits(&body(Some(128), Some(50))).is_err());
+        assert_eq!(requested_limits(&body(None, None), FREE).unwrap(), None);
+        // Memory alone gets the CPU share of its units.
+        assert_eq!(
+            requested_limits(&body(Some(384), None), FREE).unwrap(),
+            Some(ResourceLimits {
+                memory_mb: 384,
+                cpu_millis: 300
+            })
+        );
+        assert!(requested_limits(&body(None, Some(500)), FREE).is_err());
+        assert!(requested_limits(&body(Some(200), Some(500)), FREE).is_err());
+        assert!(requested_limits(&body(Some(128), Some(50)), FREE).is_err());
+    }
+
+    #[test]
+    fn a_managed_account_cannot_choose_its_cpu_or_drop_the_limit() {
+        // The CPU a customer asks for is ignored: 4 units x 250.
+        assert_eq!(
+            requested_limits(&body(Some(512), Some(64_000)), MANAGED).unwrap(),
+            Some(ResourceLimits {
+                memory_mb: 512,
+                cpu_millis: 1000
+            })
+        );
+        assert!(requested_limits(&body(None, None), MANAGED).is_err());
+        assert!(requested_limits(&body(Some(100), None), MANAGED).is_err());
     }
 }
