@@ -3,6 +3,7 @@ name = "Gitea"
 description = "Self-hosted Git service with PostgreSQL. Git works over HTTPS only (SSH is off, nothing is published). Register your account as soon as the domain is bound: the first account becomes the administrator."
 category = "devtools"
 compose = "gitea.yml"
+recommended_units = 6
 suggested_domain = { service = "gitea", port = 3000 }
 
 [[variables]]

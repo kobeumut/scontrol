@@ -169,7 +169,10 @@ async fn delete_user(
     }
     let owned = sqlx::query!(
         r#"SELECT (SELECT COUNT(*) FROM sites WHERE owner_user_id = $1) AS "sites!",
-                  (SELECT COUNT(*) FROM compose_projects WHERE owner_user_id = $1) AS "services!""#,
+                  (SELECT COUNT(*) FROM compose_projects c
+                     JOIN environments e ON e.id = c.environment_id
+                     JOIN projects p ON p.id = e.project_id
+                    WHERE p.owner_user_id = $1) AS "services!""#,
         id
     )
     .fetch_one(&mut *tx)

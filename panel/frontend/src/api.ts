@@ -148,6 +148,8 @@ export type EnvironmentSummary = {
     services: number; running: number; stopped: number; failed: number; deploying: number; not_deployed: number; domains: number;
     memory_mb: number; memory_units: number; cpu_millis: number; unlimited: number;
   };
+  /** The owner is under the reseller model: a service's limit is the whole service's, shared by its containers. */
+  limits_shared: boolean;
 };
 
 export type CloneResult = {
@@ -202,6 +204,8 @@ export type Deployment = {
   rollback_of?: string | null;
   /** Succeeded, recorded a release, and the agent still keeps its images. */
   rollback_available?: boolean;
+  /** The image tag or digest a deploy token asked for instead of the service's own. */
+  image_override?: string | null;
 };
 
 export type PinnedImage = { service: string; tag: string; image_id: string };
@@ -232,6 +236,10 @@ export type TemplateInput = { name: string; label: string; default: string | nul
 export type TemplateInfo = {
   id: string; name: string; description: string; category: string;
   suggested_domain: { service: string; port: number } | null;
+  /** Containers the application runs (one per Compose service). */
+  containers: number;
+  /** Units (128 MiB each) the whole application should get at least, shared by its containers. */
+  recommended_units: number;
   inputs: TemplateInput[]; generated: string[];
 };
 
@@ -308,9 +316,21 @@ export type Pool = { id: string; name: string; description: string; servers: Poo
 /** A server an account may place on: whether it has room, not what others reserved there. */
 export type AvailableServer = { id: string; name: string; status: string; draining: boolean; docker: boolean; free_units: number | null };
 export type AvailablePool = { id: string; name: string; description: string; unit_price_micros: number; servers: AvailableServer[] };
+/** The paying account's plan and what it already uses. */
+export type PlanUse = {
+  id: string; name: string; max_units: number; max_services: number; max_projects: number;
+  unit_price_micros: number; units_used: number; services_used: number; projects_used: number;
+};
+/**
+ * `GET /pools/available[?environment_id=]`: placement for the caller's own account, or for the
+ * account that pays for an environment (its project's owner) when one is named.
+ */
 export type AvailablePools = {
   /** Under a plan or a reseller: services always reserve units, only in these pools. */
-  managed: boolean; default_units: number; cpu_millis_per_unit: number;
+  managed: boolean; owner_user_id: string; account_kind: AccountKind; plan: PlanUse | null;
+  /** Over its credit limit: nothing new can be reserved. */
+  blocked: boolean;
+  default_units: number; cpu_millis_per_unit: number;
   currency: string; minor_decimals: number; pools: AvailablePool[];
 };
 

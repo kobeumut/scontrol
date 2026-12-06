@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, project_id, status, log_path, trigger, commit_sha, queued_at, started_at,\n                  finished_at, error_message, rollback_of,\n                  (status = 'succeeded' AND snapshot IS NOT NULL AND release_retained) AS \"rollback_available!\"\n           FROM compose_deployments WHERE project_id = $1\n           ORDER BY queued_at DESC LIMIT 100",
+  "query": "SELECT id, project_id, status, log_path, trigger, commit_sha, queued_at, started_at,\n                  finished_at, error_message, rollback_of,\n                  (status = 'succeeded' AND snapshot IS NOT NULL AND release_retained) AS \"rollback_available!\",\n                  image_override\n           FROM compose_deployments WHERE id = $1 AND project_id = $2",
   "describe": {
     "columns": [
       {
@@ -62,10 +62,16 @@
         "ordinal": 11,
         "name": "rollback_available!",
         "type_info": "Bool"
+      },
+      {
+        "ordinal": 12,
+        "name": "image_override",
+        "type_info": "Text"
       }
     ],
     "parameters": {
       "Left": [
+        "Uuid",
         "Uuid"
       ]
     },
@@ -81,8 +87,9 @@
       true,
       true,
       true,
-      null
+      null,
+      true
     ]
   },
-  "hash": "0bbc0d26252dff4c882f079e00829849e2b80e32a113ebc65e6c5d1318f35104"
+  "hash": "7b030ef466cc2ae16e044672d8fd1bc595be20c80618aa9cf59623e054c0f27b"
 }

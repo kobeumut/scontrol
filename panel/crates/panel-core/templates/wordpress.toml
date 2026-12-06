@@ -3,6 +3,7 @@ name = "WordPress"
 description = "WordPress with a dedicated MariaDB database."
 category = "cms"
 compose = "wordpress.yml"
+recommended_units = 6
 suggested_domain = { service = "wordpress", port = 80 }
 
 [[variables]]

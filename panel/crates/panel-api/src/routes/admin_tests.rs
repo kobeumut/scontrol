@@ -124,6 +124,18 @@ async fn owned_resources(pool: &sqlx::PgPool, owner: &db::users::UserRow) -> (Uu
     .await
     .unwrap();
     let (service, _) = test_support::compose_project(pool).await;
+    // A service belongs to the owner of its project (migration 0027 keeps
+    // `compose_projects.owner_user_id` equal to it), so the project moves.
+    sqlx::query(
+        "UPDATE projects SET owner_user_id = $1
+         WHERE id = (SELECT e.project_id FROM compose_projects c
+                     JOIN environments e ON e.id = c.environment_id WHERE c.id = $2)",
+    )
+    .bind(owner.id)
+    .bind(service)
+    .execute(pool)
+    .await
+    .unwrap();
     sqlx::query("UPDATE compose_projects SET owner_user_id = $1 WHERE id = $2")
         .bind(owner.id)
         .bind(service)

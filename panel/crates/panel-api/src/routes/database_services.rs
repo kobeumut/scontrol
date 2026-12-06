@@ -244,12 +244,13 @@ async fn create(
         },
     )
     .await?;
+    // Owned by the account that pays for it, whoever creates it.
     let project = db::compose_projects::create_allocated(
         &state.db,
         Uuid::new_v4(),
         body.name.trim(),
         &body.slug,
-        user.id,
+        account.id,
         body.environment_id,
         &source,
         &placed,

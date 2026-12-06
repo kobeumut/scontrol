@@ -141,7 +141,7 @@ test('a reseller sells a plan and its customer picks memory in 128 MiB steps wit
   // --- The reseller: a plan and a customer.
   const reseller = await sessionOf(browser, world.reseller);
   await expect(nav(reseller.page).getByRole('button')).toHaveText([
-    'Projects', 'Services', 'Templates', 'Databases', 'Customers', 'Usage & billing', 'API keys', 'API', 'Account',
+    'Projects', 'Services', 'Templates', 'Databases', 'Customers', 'Usage & billing', 'Monitoring', 'API keys', 'API', 'Account',
   ]);
   await openTab(reseller.page, 'Customers');
   await expect(reseller.page.getByText('No accounts yet.')).toBeVisible();
@@ -175,7 +175,7 @@ test('a reseller sells a plan and its customer picks memory in 128 MiB steps wit
   // --- The customer: a project, then a service with a chosen size.
   const buyer = await sessionOf(browser, customer);
   await expect(nav(buyer.page).getByRole('button')).toHaveText([
-    'Projects', 'Services', 'Templates', 'Databases', 'Usage & billing', 'API keys', 'API', 'Account',
+    'Projects', 'Services', 'Templates', 'Databases', 'Usage & billing', 'Monitoring', 'API keys', 'API', 'Account',
   ]);
   const slug = unique('shop');
   const project = await (await buyer.page.request.post('/api/projects', { data: { name: `Shop ${slug}`, slug } })).json();
@@ -298,10 +298,134 @@ test('a reseller sells a plan and its customer picks memory in 128 MiB steps wit
   expect((await buyer.page.request.get('/api/projects')).status()).toBe(401);
   await customerRow.getByRole('button', { name: 'resume' }).click();
   await expect(customerRow).not.toContainText('suspended');
-  // An account that still owns a project cannot be deleted.
-  reseller.page.once('dialog', (d) => d.accept());
-  await customerRow.getByRole('button', { name: 'delete' }).click();
-  await expect(reseller.page.getByRole('alert')).toContainText('still has 1 project(s), 1 service(s)');
+  // Without a plan the customer's services would be billed at nothing while the reseller pays wholesale:
+  // the "no plan" choice is closed while services run.
+  await expect(customerRow.getByLabel(`Plan of ${customer}`).locator('option', { hasText: 'no plan' })).toBeDisabled();
+  const unplanned = await reseller.page.request.patch(`/api/customers/${(await (await reseller.page.request.get('/api/customers')).json()).find((a: { username: string }) => a.username === customer).id}`, { data: { plan_id: null } });
+  expect(unplanned.status()).toBe(409);
+
+  // An account that still runs something is closed with everything it runs, after its name is typed;
+  // leaving the prompt keeps it. The prompt opens after the first delete request is refused, so each
+  // dialog is awaited in turn.
+  const closeAccount = async (typed: string | null) => {
+    const confirm = reseller.page.waitForEvent('dialog');
+    const clicked = customerRow.getByRole('button', { name: 'delete' }).click();
+    const confirmDialog = await confirm;
+    expect(confirmDialog.type()).toBe('confirm');
+    const prompt = reseller.page.waitForEvent('dialog');
+    await confirmDialog.accept();
+    await clicked;
+    const promptDialog = await prompt;
+    expect(promptDialog.type()).toBe('prompt');
+    expect(promptDialog.message()).toContain(`${customer} still has 1 project(s) and 1 service(s)`);
+    if (typed === null) await promptDialog.dismiss();
+    else await promptDialog.accept(typed);
+  };
+  await closeAccount(null);
+  await expect(customerRow.getByRole('button', { name: 'delete' })).toBeEnabled();
+  await expect(customerRow).toBeVisible();
+  await expect(reseller.page.getByRole('alert')).toHaveCount(0);
+  await closeAccount(customer);
+  await expect(reseller.page.getByRole('status')).toContainText(`Closed ${customer} with 1 service(s) and 1 project(s).`);
+  await expect(reseller.page.getByRole('row', { name: new RegExp(customer) })).toHaveCount(0);
+  expect((await page.request.get(`/api/compose-projects/${service.id}`)).status()).toBe(404);
+
+  expect(reseller.failures).toEqual([]);
+  expect(buyer.failures).toEqual([]);
+  await buyer.context.close();
+  await reseller.context.close();
+  await tearDown(page.request, world);
+  expect(adminFailures).toEqual([]);
+});
+
+test('a one-unit plan sizes the form alike, an admin sees the owner\'s plan, a customer monitors its services', async ({ page, browser }) => {
+  const adminFailures = watchForFailures(page);
+  await signIn(page);
+  const world = await setUp(page.request, 'one');
+  const reseller = await sessionOf(browser, world.reseller);
+  const planName = `Tiny ${unique('p')}`;
+  const plan = await (await reseller.page.request.post('/api/plans', {
+    data: { name: planName, max_units: 1, max_services: 5, max_projects: 2, unit_price_micros: 4000, monthly_fee_minor: 0, pool_ids: [world.poolId] },
+  })).json();
+  const customer = unique('tiny').replace(/-/g, '_');
+  const created = await reseller.page.request.post('/api/customers', {
+    data: { username: customer, email: `${customer}@example.test`, password: PASSWORD, plan_id: plan.id },
+  });
+  expect(created.status()).toBe(201);
+  const buyer = await sessionOf(browser, customer);
+  // The platform's registries and GitHub Apps are closed to a managed account: never asked for.
+  const platformRequests: string[] = [];
+  buyer.page.on('request', (r) => { if (/\/api\/(registries|github-apps)/.test(r.url())) platformRequests.push(r.url()); });
+  const slug = unique('tiny');
+  const projectName = `Tiny ${slug}`;
+  const project = await (await buyer.page.request.post('/api/projects', { data: { name: projectName, slug } })).json();
+  const environment = project.environments[0].id as string;
+
+  // The form: the default of 2 units is capped by the plan, so the one choice is chosen,
+  // priced and sent as one unit (state, dropdown, preview and request agree).
+  await openTab(buyer.page, 'Services');
+  await buyer.page.getByRole('button', { name: 'New service' }).click();
+  const form = buyer.page.locator('form.card').filter({ has: buyer.page.getByRole('radiogroup', { name: 'Source' }) });
+  await form.getByLabel('Name', { exact: true }).fill(`${slug}-web`);
+  await form.getByLabel('Slug').fill(`${slug}-web`);
+  await form.getByRole('radio', { name: 'Raw Compose', exact: true }).click();
+  await form.getByLabel('Project / environment').selectOption(environment);
+  const placement = form.getByRole('group', { name: 'Resources and placement' });
+  await expect(placement.getByLabel('Memory').locator('option')).toHaveText(['128 MiB (1 unit)']);
+  await expect(placement.getByLabel('Memory')).toHaveValue('1');
+  await expect(placement).toContainText('with 0.1 CPU');
+  await expect(placement.getByRole('status', { name: 'Price preview' })).toContainText('0.004 USD per hour');
+  await expect(placement.getByRole('status', { name: 'Price preview' })).toContainText(`Plan ${planName}: 0 of 1 units in use`);
+  await expect(placement.getByRole('alert')).toHaveCount(0);
+  await expect(form.getByLabel('Private registry')).toHaveCount(0);
+  const response = buyer.page.waitForResponse((r) => r.url().endsWith('/api/compose-projects') && r.request().method() === 'POST');
+  await form.getByRole('button', { name: /^Create/ }).click();
+  const answer = await response;
+  expect(answer.status()).toBe(202);
+  expect(JSON.parse(answer.request().postData() ?? '{}').memory_mb).toBe(128);
+  const service = (await answer.json()).project;
+  expect(service.resource_limits).toEqual({ memory_mb: 128, cpu_millis: 100 });
+  await expect(buyer.page.getByRole('heading', { name: new RegExp(`${slug}-web`) })).toBeVisible();
+  // The service page has no registry section either.
+  await expect(buyer.page.getByRole('heading', { name: 'Resources', exact: true })).toBeVisible();
+  await expect(buyer.page.getByRole('heading', { name: 'Registry', exact: true })).toHaveCount(0);
+  expect(platformRequests).toEqual([]);
+
+  // The project page: the limit is the service's, shared by its containers, not per container.
+  await openTab(buyer.page, 'Projects');
+  await buyer.page.getByRole('button', { name: projectName }).click();
+  const production = buyer.page.getByRole('tabpanel', { name: 'production environment' });
+  await expect(production.getByLabel('Environment totals')).toContainText('reserved 128 MiB (1 unit of 128 MiB)');
+  await expect(production.getByLabel('Environment totals')).toContainText('shared by its containers');
+  await expect(production.getByRole('row', { name: new RegExp(`${slug}-web`) })).toContainText('128 MiB for the service, shared by its containers');
+
+  // Monitoring for a customer: its own services, no host.
+  await openTab(buyer.page, 'Monitoring');
+  await expect(buyer.page.getByRole('heading', { name: 'Monitoring' })).toBeVisible();
+  await expect(buyer.page.getByLabel('Service', { exact: true })).toHaveValue(service.id);
+  await expect(buyer.page.getByRole('heading', { name: 'Server', exact: true })).toHaveCount(0);
+  await expect(buyer.page.getByText(/No stored samples for/)).toBeVisible();
+
+  // The template catalogue says what each application needs, and the install form warns below it.
+  await openTab(buyer.page, 'Templates');
+  const n8n = buyer.page.locator('article.card').filter({ has: buyer.page.getByRole('heading', { name: 'n8n', exact: true }) });
+  await expect(n8n).toContainText('2 containers · needs 1 GiB (8 units)');
+  await n8n.getByRole('button', { name: 'Install…' }).click();
+  const install = buyer.page.locator('form.card').filter({ has: buyer.page.getByRole('heading', { name: 'Install n8n' }) });
+  await install.getByLabel('Project / environment').selectOption(environment);
+  await expect(install.getByRole('group', { name: 'Resources and placement' }).getByRole('alert').first())
+    .toContainText('needs at least 8 units (1 GiB) for its 2 containers');
+
+  // An admin opening the form in the customer's project sees the customer's plan, which is what the server applies.
+  await openTab(page, 'Services');
+  await page.getByRole('button', { name: 'New service' }).click();
+  const adminForm = page.locator('form.card').filter({ has: page.getByRole('radiogroup', { name: 'Source' }) });
+  await expect(adminForm.getByRole('group', { name: 'Resources and placement' })).toHaveCount(0);
+  await expect(adminForm.getByLabel('Private registry')).toBeVisible();
+  await adminForm.getByLabel('Project / environment').selectOption(environment);
+  const adminPlacement = adminForm.getByRole('group', { name: 'Resources and placement' });
+  await expect(adminPlacement.getByRole('status', { name: 'Price preview' })).toContainText(`Plan ${planName}: 1 of 1 units in use`);
+  await expect(adminPlacement.getByRole('alert')).toContainText('Quota full: your plan has 0 units left and this asks for 1.');
 
   expect(reseller.failures).toEqual([]);
   expect(buyer.failures).toEqual([]);

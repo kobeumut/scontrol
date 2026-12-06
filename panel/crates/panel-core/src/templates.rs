@@ -56,14 +56,61 @@ pub struct TemplateMeta {
     pub compose: String,
     #[serde(default)]
     pub suggested_domain: Option<SuggestedDomain>,
+    /// Resource units (128 MiB each, with their CPU share) the whole
+    /// application should get at least, shared by all its containers. An
+    /// install of a managed account below this is warned about.
+    #[serde(default = "default_recommended_units")]
+    pub recommended_units: u32,
     #[serde(default)]
     pub variables: Vec<TemplateVariable>,
+}
+
+fn default_recommended_units() -> u32 {
+    2
 }
 
 #[derive(Debug, Clone)]
 pub struct Template {
     pub meta: TemplateMeta,
     pub compose_yaml: String,
+}
+
+impl Template {
+    /// How many containers the template starts: the services of its
+    /// Compose file (one container each; templates never scale).
+    pub fn container_count(&self) -> usize {
+        compose_service_count(&self.compose_yaml)
+    }
+}
+
+/// The number of entries under the top-level `services:` of a Compose
+/// file. Templates are written by hand in the plain two-space style, so a
+/// line scan is enough: an entry is a two-space-indented key under
+/// `services:`.
+pub fn compose_service_count(compose: &str) -> usize {
+    let mut in_services = false;
+    let mut count = 0;
+    for line in compose.lines() {
+        if line.is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        if !line.starts_with(' ') {
+            in_services = line.trim_end() == "services:";
+            continue;
+        }
+        if in_services && !line.starts_with("   ") {
+            let key = line.trim();
+            if key.ends_with(':')
+                && key.len() > 1
+                && key[..key.len() - 1]
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            {
+                count += 1;
+            }
+        }
+    }
+    count
 }
 
 const MAX_GENERATED_LENGTH: usize = 128;
@@ -82,6 +129,15 @@ impl Template {
         }
         if compose_yaml.trim().is_empty() || compose_yaml.len() > 512 * 1024 {
             return Err(format!("template {} has an invalid Compose file", meta.id));
+        }
+        if compose_service_count(compose_yaml) == 0 {
+            return Err(format!("template {} defines no services", meta.id));
+        }
+        if !(1..=512).contains(&meta.recommended_units) {
+            return Err(format!(
+                "template {} needs recommended_units of 1..=512",
+                meta.id
+            ));
         }
         if let Some(domain) = &meta.suggested_domain {
             if !validate::is_valid_service_name(&domain.service) || domain.port == 0 {
@@ -330,6 +386,25 @@ default = "localhost"
 "#;
     const YML: &str =
         "services:\n  a:\n    image: x\n    environment:\n      P: ${PW}\n      H: ${HOST}\n";
+
+    #[test]
+    fn counts_the_services_of_a_compose_file() {
+        let compose = "services:\n  web:\n    image: nginx\n    ports:\n      - \"80:80\"\n  # a comment\n  db:\n    image: postgres\nvolumes:\n  data:\n  other:\n";
+        assert_eq!(compose_service_count(compose), 2);
+        assert_eq!(compose_service_count("volumes:\n  data:\n"), 0);
+        for template in catalogue() {
+            assert!(
+                template.container_count() >= 1,
+                "{} has no services",
+                template.meta.id
+            );
+            assert!(
+                template.meta.recommended_units as usize >= template.container_count(),
+                "{} recommends fewer units than containers",
+                template.meta.id
+            );
+        }
+    }
 
     #[test]
     fn shipped_catalogue_parses() {

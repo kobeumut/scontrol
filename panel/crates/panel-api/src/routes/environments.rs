@@ -280,7 +280,9 @@ pub(crate) async fn clone(
             source: &source,
             name,
             slug: &slug,
-            owner_user_id: principal.id,
+            // The copies belong to the project's owner, like the originals,
+            // whoever asks for the clone.
+            owner_user_id: project.owner_user_id,
         },
     )
     .await?;

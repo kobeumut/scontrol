@@ -3,6 +3,7 @@ name = "Ghost"
 description = "Ghost publishing platform with MySQL."
 category = "cms"
 compose = "ghost.yml"
+recommended_units = 6
 suggested_domain = { service = "ghost", port = 2368 }
 
 [[variables]]

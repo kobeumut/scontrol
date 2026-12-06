@@ -821,6 +821,93 @@ mod tests {
     /// closing preview's jobs are never claimed, a job claimed before the
     /// close is cancelled and waited out, and a transition blocked behind a
     /// close queues nothing.
+    /// A suspended account (or one whose reseller is suspended) gets no
+    /// preview deployment from a pull request: neither a new preview nor a
+    /// redeployment of an open one, exactly like every other deploy path.
+    #[tokio::test]
+    async fn a_suspended_owner_gets_no_preview_deployment() {
+        let _guard = test_support::QUEUE_TESTS.lock().await;
+        let (state, _adapter, router, _cookie, project, secret, slug) = setup().await;
+        let pool = state.db.clone();
+        // The parent belongs to a plain user's project (an admin cannot be
+        // suspended in effect).
+        let owner = test_support::user(&pool, false).await;
+        let environment = db::projects::default_environment(&pool, owner.id)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE compose_projects SET environment_id = $1 WHERE id = $2")
+            .bind(environment)
+            .bind(project)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let suspend = |on: bool| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(
+                    "UPDATE users SET suspended_at = CASE WHEN $2 THEN now() END WHERE id = $1",
+                )
+                .bind(owner.id)
+                .bind(on)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        };
+        let queued = |preview: Uuid| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT COUNT(*) FROM compose_deployments WHERE project_id = $1",
+                )
+                .bind(preview)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
+        };
+
+        // Opened while suspended: refused, and no preview exists.
+        suspend(true).await;
+        let (status, answer) = deliver(&router, project, &secret, pr_event("opened", 7, 1)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+        assert!(answer["error"].as_str().unwrap().contains("suspended"));
+        assert!(db::previews::find_by_pr(&pool, project, 7)
+            .await
+            .unwrap()
+            .is_none());
+
+        // Resumed: the same event creates the preview with one deployment.
+        suspend(false).await;
+        let (status, opened) = deliver(&router, project, &secret, pr_event("opened", 7, 1)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{opened}");
+        assert_eq!(opened["preview"], format!("{slug}-pr-7"));
+        let preview = db::previews::find_by_pr(&pool, project, 7)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(queued(preview.preview_project_id).await, 1);
+
+        // A push to the open pull request while suspended queues nothing and
+        // leaves the preview as it was; afterwards it is redeployed.
+        suspend(true).await;
+        let (status, answer) =
+            deliver(&router, project, &secret, pr_event("synchronize", 7, 1)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+        assert_eq!(queued(preview.preview_project_id).await, 1);
+        let unchanged = db::previews::find_by_pr(&pool, project, 7)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(unchanged.status, "active");
+        suspend(false).await;
+        let (status, _) = deliver(&router, project, &secret, pr_event("synchronize", 7, 1)).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        // The queued deployment is reused; a second push after it would run
+        // queues another, which is the existing behaviour.
+        assert!(queued(preview.preview_project_id).await >= 1);
+    }
+
     #[tokio::test]
     async fn closing_previews_never_start_a_deployment() {
         let _guard = test_support::QUEUE_TESTS.lock().await;

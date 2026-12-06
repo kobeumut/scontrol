@@ -25,7 +25,7 @@ export function ApiDocs({ onOpenKeys }: { onOpenKeys: () => void }) {
     { title: 'Clone an environment (definitions and variables, no data or domains)',
       command: `curl -X POST -H "Authorization: Bearer $SCONTROL_KEY" -H "Content-Type: application/json" \\\n  -d '{"name": "staging", "deploy": false}' ${base}/projects/${project}/environments/${environment}/clone` },
     { title: 'Scale a service to 512 MiB (4 × 128 MiB) and half a CPU, and redeploy',
-      command: `curl -X PUT -H "Authorization: Bearer $SCONTROL_KEY" -H "Content-Type: application/json" \\\n  -d '{"memory_mb": 512, "cpu_millis": 500, "redeploy": true}' ${base}/compose-projects/${service}/resources` },
+      command: `# cpu_millis is ignored for an account with a plan: its CPU is the share that comes with the units (4 × cpu_millis_per_unit).\ncurl -X PUT -H "Authorization: Bearer $SCONTROL_KEY" -H "Content-Type: application/json" \\\n  -d '{"memory_mb": 512, "cpu_millis": 500, "redeploy": true}' ${base}/compose-projects/${service}/resources` },
     { title: 'Deploy a service', command: `curl -X POST -H "Authorization: Bearer $SCONTROL_KEY" ${base}/compose-projects/${service}/deploy` },
   ];
 

@@ -64,6 +64,8 @@ fn id_of(value: &Value) -> Uuid {
 
 struct Stack {
     state: AppState,
+    /// The mock agent of this host.
+    adapter: Arc<MockAdapter>,
     router: axum::Router,
     admin: String,
     /// Keeps this test's servers `online` (see `test_support::SERVER_STATUS`).
@@ -73,12 +75,14 @@ struct Stack {
 async fn stack() -> Stack {
     let servers = test_support::SERVER_STATUS.read().await;
     let pool = test_support::test_pool().await;
-    let state = test_support::app_state(pool.clone(), Arc::new(MockAdapter::new()));
+    let adapter = Arc::new(MockAdapter::new());
+    let state = test_support::app_state(pool.clone(), adapter.clone());
     let admin = test_support::user(&pool, true).await;
     Stack {
         admin: test_support::session_cookie(&state, admin.id).await,
         router: crate::routes::build_router(state.clone()),
         state,
+        adapter,
         _servers: servers,
     }
 }
@@ -2273,7 +2277,8 @@ async fn the_migration_keeps_existing_data() {
     };
     apply(1..=25).await;
 
-    let (admin, second_admin, user, project, environment, limited, unlimited) = (
+    let (admin, second_admin, user, project, environment, limited, unlimited, helped) = (
+        Uuid::new_v4(),
         Uuid::new_v4(),
         Uuid::new_v4(),
         Uuid::new_v4(),
@@ -2291,7 +2296,8 @@ async fn the_migration_keeps_existing_data() {
          INSERT INTO environments (id, project_id, name, slug) VALUES ('{environment}', '{project}', 'production', 'production');
          INSERT INTO compose_projects (id, name, slug, owner_user_id, source, environment_id, memory_mb, cpu_millis) VALUES
            ('{limited}', 'web', 'web', '{user}', '{{\"kind\":\"raw\",\"compose_yaml\":\"services: {{}}\"}}', '{environment}', 384, 750),
-           ('{unlimited}', 'api', 'api', '{user}', '{{\"kind\":\"raw\",\"compose_yaml\":\"services: {{}}\"}}', '{environment}', NULL, NULL);
+           ('{unlimited}', 'api', 'api', '{user}', '{{\"kind\":\"raw\",\"compose_yaml\":\"services: {{}}\"}}', '{environment}', NULL, NULL),
+           ('{helped}', 'cron', 'cron', '{second_admin}', '{{\"kind\":\"raw\",\"compose_yaml\":\"services: {{}}\"}}', '{environment}', NULL, NULL);
          INSERT INTO role_bindings (id, user_id, role_id, project_id)
            SELECT gen_random_uuid(), '{user}', id, '{project}' FROM roles LIMIT 1;"
     ))
@@ -2299,7 +2305,29 @@ async fn the_migration_keeps_existing_data() {
     .await
     .unwrap();
 
-    apply(26..=26).await;
+    apply(26..=27).await;
+
+    // A service an admin created in the user's project (as every create
+    // path did before GENE-271) now belongs to the project's owner, and so
+    // does a new one whoever the row names.
+    let owners: Vec<(String, Uuid)> =
+        sqlx::query_as("SELECT slug, owner_user_id FROM compose_projects ORDER BY slug")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        owners,
+        vec![
+            ("api".into(), user),
+            ("cron".into(), user),
+            ("web".into(), user)
+        ]
+    );
+    sqlx::query("DELETE FROM compose_projects WHERE id = $1")
+        .bind(helped)
+        .execute(&pool)
+        .await
+        .unwrap();
 
     // Admins are `admin`; everyone else is a customer of the oldest admin,
     // without a plan: unmanaged, so nothing they do is limited or billed.
@@ -2338,8 +2366,10 @@ async fn the_migration_keeps_existing_data() {
     // The limited one starts its history; the local server is unbounded
     // and in no pool; billing starts with the current hour.
     let spans: Vec<(Uuid, Uuid, i32, bool)> = sqlx::query_as(
-        "SELECT service_id, owner_user_id, units, ended_at IS NULL FROM service_allocations",
+        "SELECT service_id, owner_user_id, units, ended_at IS NULL FROM service_allocations
+         WHERE service_id <> $1",
     )
+    .bind(helped)
     .fetch_all(&pool)
     .await
     .unwrap();
@@ -2369,7 +2399,7 @@ async fn the_migration_keeps_existing_data() {
     // value, more projects, and deleting an admin who is someone's parent.
     sqlx::raw_sql(&format!(
         "INSERT INTO compose_projects (id, name, slug, owner_user_id, source, environment_id) VALUES
-           (gen_random_uuid(), 'new', 'new', '{user}', '{{\"kind\":\"raw\",\"compose_yaml\":\"services: {{}}\"}}', '{environment}');
+           (gen_random_uuid(), 'new', 'new', '{second_admin}', '{{\"kind\":\"raw\",\"compose_yaml\":\"services: {{}}\"}}', '{environment}');
          UPDATE compose_projects SET memory_mb = 1024, cpu_millis = 4000 WHERE id = '{unlimited}';
          INSERT INTO projects (id, name, slug, owner_user_id) VALUES (gen_random_uuid(), 'Two', 'two', '{user}');
          DELETE FROM users WHERE id = '{admin}';"
@@ -2393,10 +2423,579 @@ async fn the_migration_keeps_existing_data() {
         .unwrap(),
         Some(4000)
     );
+    assert_eq!(
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT owner_user_id FROM compose_projects WHERE slug = 'new'"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        user
+    );
 
     pool.close().await;
     sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
         .execute(&mut admin_connection)
         .await
         .unwrap();
+}
+
+// ------------------------------------------------------------ GENE-271
+// Regressions of the audit of stages 1–3 (GENE-270).
+
+/// BULGU-01: a service belongs to the account that pays for it (the owner
+/// of its project), whoever creates it. An admin or helper acting in a
+/// customer's project does not become the owner of the row, so deleting
+/// the helper never takes the customer's services down, and the helper is
+/// not reported as holding them.
+#[tokio::test]
+async fn services_belong_to_the_project_owner_whoever_creates_them() {
+    let stack = stack().await;
+    let t = tenant(&stack).await;
+    let helper = test_support::user(&stack.state.db, true).await;
+    let helper_cookie = test_support::session_cookie(&stack.state, helper.id).await;
+    let owner_of = |service: Uuid| {
+        let db = stack.state.db.clone();
+        async move {
+            sqlx::query_scalar::<_, Uuid>(
+                "SELECT owner_user_id FROM compose_projects WHERE id = $1",
+            )
+            .bind(service)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+        }
+    };
+
+    // Every create path, driven by the helper in the customer's environment.
+    let (status, created) = stack
+        .create_service(
+            Auth::Cookie(&helper_cookie),
+            t.environment,
+            json!({ "memory_mb": 128 }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{created}");
+    assert_eq!(created["project"]["owner_user_id"], json!(t.customer));
+    let raw = id_of(&created["project"]);
+
+    let installed = stack
+        .ok(
+            &helper_cookie,
+            Method::POST,
+            "/api/templates/uptime-kuma/install",
+            Some(json!({
+                "name": "Status", "slug": unique("kuma"), "environment_id": t.environment,
+                "deploy": false, "memory_mb": 256,
+            })),
+        )
+        .await;
+    let template = id_of(&installed["project"]);
+    assert_eq!(owner_of(template).await, t.customer);
+
+    let database = stack
+        .ok(
+            &helper_cookie,
+            Method::POST,
+            "/api/database-services",
+            Some(json!({
+                "name": "Shop DB", "slug": unique("db"), "engine": "postgres",
+                "environment_id": t.environment, "deploy": false, "memory_mb": 256,
+            })),
+        )
+        .await;
+    let database = id_of(&database["service"]["project"]);
+    assert_eq!(owner_of(database).await, t.customer);
+
+    let cloned = stack
+        .ok(
+            &helper_cookie,
+            Method::POST,
+            &format!(
+                "/api/projects/{}/environments/{}/clone",
+                t.project, t.environment
+            ),
+            Some(json!({ "name": "staging", "deploy": false })),
+        )
+        .await;
+    let copies = cloned["services"].as_array().unwrap();
+    assert_eq!(copies.len(), 4, "{cloned}");
+    for copy in copies {
+        assert_eq!(owner_of(id_of(copy)).await, t.customer);
+    }
+
+    // The quota counted all of it against the customer, and the helper
+    // holds nothing.
+    let usage = db::accounts::quota_use(&stack.state.db, t.customer)
+        .await
+        .unwrap();
+    assert_eq!((usage.services, usage.units), (8, 14));
+    assert_eq!(
+        db::accounts::holdings(&stack.state.db, helper.id)
+            .await
+            .unwrap()
+            .services,
+        0
+    );
+    let customer_row = stack
+        .ok(&t.reseller_cookie, Method::GET, "/api/customers", None)
+        .await;
+    let customer_row = customer_row
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == json!(t.customer))
+        .unwrap()
+        .clone();
+    assert_eq!(customer_row["services"], 8);
+
+    // The summary of the environment says the limits are the service's,
+    // shared by its containers (BULGU-03); an admin's own are per container.
+    let summary = stack
+        .ok(
+            &t.customer_cookie,
+            Method::GET,
+            &format!(
+                "/api/projects/{}/environments/{}/summary",
+                t.project, t.environment
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(summary["limits_shared"], true);
+    let (admin_project, admin_environment) = stack.project(&stack.admin).await;
+    let summary = stack
+        .ok(
+            &stack.admin,
+            Method::GET,
+            &format!("/api/projects/{admin_project}/environments/{admin_environment}/summary"),
+            None,
+        )
+        .await;
+    assert_eq!(summary["limits_shared"], false);
+
+    // Deleting the helper (with its resources) removes nothing of the
+    // customer's: the services are still there, untouched.
+    let before = stack.adapter.calls.lock().unwrap().len();
+    let (status, answer) = call(
+        &stack.router,
+        Auth::Cookie(&stack.admin),
+        Method::DELETE,
+        &format!("/api/admin/users/{}?delete_resources=true", helper.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["removed"], Value::Null);
+    assert_eq!(stack.adapter.calls.lock().unwrap().len(), before);
+    for service in [raw, template, database, t.service] {
+        assert_eq!(owner_of(service).await, t.customer);
+    }
+    assert_eq!(
+        db::accounts::quota_use(&stack.state.db, t.customer)
+            .await
+            .unwrap()
+            .services,
+        8
+    );
+}
+
+/// B/3: a form opened in a customer's project asks placement for the
+/// customer, not for whoever is signed in; the answer carries the plan
+/// and what it uses. Without read access to the environment, nothing.
+#[tokio::test]
+async fn placement_follows_the_owner_of_the_environment() {
+    let stack = stack().await;
+    let t = tenant(&stack).await;
+    let own = stack
+        .ok(&stack.admin, Method::GET, "/api/pools/available", None)
+        .await;
+    assert_eq!(own["managed"], false);
+    assert_eq!(own["plan"], Value::Null);
+    let theirs = stack
+        .ok(
+            &stack.admin,
+            Method::GET,
+            &format!("/api/pools/available?environment_id={}", t.environment),
+            None,
+        )
+        .await;
+    assert_eq!(theirs["managed"], true, "{theirs}");
+    assert_eq!(theirs["owner_user_id"], json!(t.customer));
+    assert_eq!(theirs["account_kind"], "customer");
+    assert_eq!(theirs["plan"]["max_units"], 16);
+    assert_eq!(theirs["plan"]["units_used"], 2);
+    assert_eq!(theirs["plan"]["services_used"], 1);
+    assert_eq!(theirs["blocked"], false);
+    let pools: Vec<Uuid> = theirs["pools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(id_of)
+        .collect();
+    assert_eq!(pools, vec![t.pool]);
+    // The customer's own answer is the same account.
+    let mine = stack
+        .ok(
+            &t.customer_cookie,
+            Method::GET,
+            &format!("/api/pools/available?environment_id={}", t.environment),
+            None,
+        )
+        .await;
+    assert_eq!(mine["owner_user_id"], json!(t.customer));
+    assert_eq!(mine["plan"]["name"], theirs["plan"]["name"]);
+    // Another tenant's customer cannot ask about this environment.
+    let (stranger, stranger_cookie) = stack.customer(&t.reseller_cookie, Some(t.plan)).await;
+    let (status, _) = call(
+        &stack.router,
+        Auth::Cookie(&stranger_cookie),
+        Method::GET,
+        &format!("/api/pools/available?environment_id={}", t.environment),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_ne!(stranger, t.customer);
+    let (status, _) = call(
+        &stack.router,
+        Auth::Cookie(&stack.admin),
+        Method::GET,
+        &format!("/api/pools/available?environment_id={}", Uuid::new_v4()),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// BULGU-05: once an amount is recorded, the currency and its decimals are
+/// fixed, because stored amounts are not rescaled. The other settings
+/// still change.
+#[tokio::test]
+async fn the_currency_scale_is_fixed_once_amounts_are_recorded() {
+    let stack = stack().await;
+    let _t = tenant(&stack).await; // a plan exists, so amounts are recorded
+    let current = stack
+        .ok(&stack.admin, Method::GET, "/api/billing/settings", None)
+        .await;
+    let same = json!({
+        "currency": current["currency"],
+        "minor_decimals": current["minor_decimals"],
+        "cpu_millis_per_unit": current["cpu_millis_per_unit"],
+        "default_units": current["default_units"],
+    });
+    for (field, value) in [
+        ("currency", json!("EUR")),
+        (
+            "minor_decimals",
+            json!(current["minor_decimals"].as_i64().unwrap() + 1),
+        ),
+    ] {
+        let mut body = same.clone();
+        body[field] = value;
+        let (status, answer) = call(
+            &stack.router,
+            Auth::Cookie(&stack.admin),
+            Method::PUT,
+            "/api/billing/settings",
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{field}: {answer}");
+        assert!(answer["error"]
+            .as_str()
+            .unwrap()
+            .contains("cannot change once"));
+    }
+    let after = stack
+        .ok(
+            &stack.admin,
+            Method::PUT,
+            "/api/billing/settings",
+            Some(same),
+        )
+        .await;
+    assert_eq!(after["currency"], current["currency"]);
+    assert_eq!(after["minor_decimals"], current["minor_decimals"]);
+}
+
+/// BULGU-06: a reseller's customer that runs services keeps a plan: with
+/// none, the hourly collector would bill the customer nothing while the
+/// reseller keeps paying wholesale.
+#[tokio::test]
+async fn a_customer_with_services_keeps_a_plan() {
+    let stack = stack().await;
+    let t = tenant(&stack).await;
+    let uri = format!("/api/customers/{}", t.customer);
+    let (status, answer) = call(
+        &stack.router,
+        Auth::Cookie(&t.reseller_cookie),
+        Method::PATCH,
+        &uri,
+        Some(json!({ "plan_id": null })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert!(answer["error"].as_str().unwrap().contains("1 service(s)"));
+    let still = stack
+        .ok(&t.reseller_cookie, Method::GET, "/api/customers", None)
+        .await;
+    assert!(still
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["id"] == json!(t.customer) && a["plan_id"] == json!(t.plan)));
+    // Another plan is fine; without services the plan can go.
+    let other = stack.plan(&t.reseller_cookie, &[t.pool], 16, 4000).await;
+    let changed = stack
+        .ok(
+            &t.reseller_cookie,
+            Method::PATCH,
+            &uri,
+            Some(json!({ "plan_id": other })),
+        )
+        .await;
+    assert_eq!(changed["plan_id"], json!(other));
+    sqlx::query("DELETE FROM compose_projects WHERE id = $1")
+        .bind(t.service)
+        .execute(&stack.state.db)
+        .await
+        .unwrap();
+    let cleared = stack
+        .ok(
+            &t.reseller_cookie,
+            Method::PATCH,
+            &uri,
+            Some(json!({ "plan_id": null })),
+        )
+        .await;
+    assert_eq!(cleared["plan_id"], Value::Null);
+}
+
+/// BULGU-08: assigning a plan takes the account's allocation lock, so a
+/// service created meanwhile is judged under the plan; a resize keeps the
+/// pool of its reservation; and more CPU is growth that the server's CPU
+/// capacity judges even when memory shrinks.
+#[tokio::test]
+async fn plan_assignment_locks_resizes_keep_the_pool_and_cpu_growth_is_judged() {
+    let stack = stack().await;
+    let t = tenant(&stack).await;
+
+    // 1. The lock: while a transaction holds the customer's allocation
+    //    lock (as every service insert does), `set_plan` waits for it.
+    let other = stack.plan(&t.reseller_cookie, &[t.pool], 16, 4000).await;
+    let mut holder = stack.state.db.begin().await.unwrap();
+    sqlx::query("SELECT lock_allocation('account', $1)")
+        .bind(t.customer)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let db = stack.state.db.clone();
+    let assigning =
+        tokio::spawn(async move { db::accounts::set_plan(&db, t.customer, Some(other)).await });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !assigning.is_finished(),
+        "set_plan did not wait for the allocation lock"
+    );
+    holder.commit().await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), assigning)
+        .await
+        .expect("set_plan finished once the lock was released")
+        .unwrap()
+        .unwrap();
+
+    // 2. Scaling the service closes one span and opens the next in the
+    //    same pool, through the closed row (no history scan).
+    stack
+        .ok(
+            &t.customer_cookie,
+            Method::PUT,
+            &format!("/api/compose-projects/{}/resources", t.service),
+            Some(json!({ "memory_mb": 512, "redeploy": false })),
+        )
+        .await;
+    let spans: Vec<(Option<Uuid>, i32, bool)> = sqlx::query_as(
+        "SELECT pool_id, units, ended_at IS NULL FROM service_allocations
+         WHERE service_id = $1 ORDER BY id",
+    )
+    .bind(t.service)
+    .fetch_all(&stack.state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        spans,
+        vec![(Some(t.pool), 2, false), (Some(t.pool), 4, true)]
+    );
+
+    // 3. CPU growth on a server with a CPU capacity: a service that shrinks
+    //    its memory but asks for more CPU than it held must fit.
+    let server = stack.server(Some(8192)).await;
+    sqlx::query("UPDATE servers SET capacity_cpu_millis = 300 WHERE id = $1")
+        .bind(server)
+        .execute(&stack.state.db)
+        .await
+        .unwrap();
+    let plain = test_support::user(&stack.state.db, false).await;
+    grant_everything(&stack, plain.id).await;
+    let plain_cookie = test_support::session_cookie(&stack.state, plain.id).await;
+    let (_, environment) = stack.project(&plain_cookie).await;
+    let (status, created) = stack
+        .create_service(
+            Auth::Cookie(&plain_cookie),
+            environment,
+            json!({ "memory_mb": 256, "server_id": server }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{created}");
+    let service = id_of(&created["project"]);
+    assert_eq!(created["project"]["resource_limits"]["cpu_millis"], 200);
+    let refused =
+        sqlx::query("UPDATE compose_projects SET memory_mb = 128, cpu_millis = 400 WHERE id = $1")
+            .bind(service)
+            .execute(&stack.state.db)
+            .await
+            .unwrap_err();
+    assert_eq!(
+        crate::error::allocation_refusal(&refused).as_deref(),
+        Some("the server has not enough free CPU")
+    );
+    sqlx::query("UPDATE compose_projects SET memory_mb = 128, cpu_millis = 250 WHERE id = $1")
+        .bind(service)
+        .execute(&stack.state.db)
+        .await
+        .unwrap();
+}
+
+/// BULGU-09/3: an admin asking for the month of a reseller that does not
+/// exist (or is not a reseller) gets `404`, not an empty summary.
+#[tokio::test]
+async fn the_billing_summary_names_an_unknown_reseller() {
+    let stack = stack().await;
+    let t = tenant(&stack).await;
+    for id in [Uuid::new_v4(), t.customer] {
+        let (status, answer) = call(
+            &stack.router,
+            Auth::Cookie(&stack.admin),
+            Method::GET,
+            &format!("/api/billing/summary?reseller_id={id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
+    }
+    let summary = stack
+        .ok(
+            &stack.admin,
+            Method::GET,
+            &format!("/api/billing/summary?reseller_id={}", t.reseller),
+            None,
+        )
+        .await;
+    assert_eq!(summary["tenant_id"], json!(t.reseller));
+}
+
+/// C/3: a reseller closes a customer with everything it runs in one step:
+/// the services are torn down on their servers, the projects deleted, the
+/// account gone. A reseller with customers is still refused.
+#[tokio::test]
+async fn a_manager_can_close_an_account_with_everything_it_runs() {
+    let stack = stack().await;
+    let t = tenant(&stack).await;
+    let agent = Arc::new(MockAdapter::new());
+    stack.state.agents.set_override(t.server, agent.clone());
+    let uri = format!("/api/customers/{}", t.customer);
+    // Without the flag: refused, as before.
+    let (status, _) = call(
+        &stack.router,
+        Auth::Cookie(&t.reseller_cookie),
+        Method::DELETE,
+        &uri,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    // A reseller with customers: refused even with the flag.
+    let (status, _) = call(
+        &stack.router,
+        Auth::Cookie(&stack.admin),
+        Method::DELETE,
+        &format!("/api/customers/{}?delete_resources=true", t.reseller),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    // Another tenant's reseller cannot close it at all.
+    let b = tenant(&stack).await;
+    let (status, _) = call(
+        &stack.router,
+        Auth::Cookie(&b.reseller_cookie),
+        Method::DELETE,
+        &format!("{uri}?delete_resources=true"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, closed) = call(
+        &stack.router,
+        Auth::Cookie(&t.reseller_cookie),
+        Method::DELETE,
+        &format!("{uri}?delete_resources=true"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{closed}");
+    assert_eq!(closed["services"].as_array().unwrap().len(), 1);
+    assert_eq!(closed["projects"], 1);
+    assert!(agent
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|c| c.contains("remove_compose_project")));
+    let listed = stack
+        .ok(&t.reseller_cookie, Method::GET, "/api/customers", None)
+        .await;
+    assert!(!listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["id"] == json!(t.customer)));
+    assert!(db::accounts::load(&stack.state.db, t.customer)
+        .await
+        .unwrap()
+        .is_none());
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projects WHERE owner_user_id = $1")
+        .bind(t.customer)
+        .fetch_one(&stack.state.db)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+/// B/1: the catalogue says how many containers a template runs and what
+/// it needs, so a plan customer is not surprised by an out-of-memory kill.
+#[tokio::test]
+async fn templates_name_their_containers_and_recommended_units() {
+    let stack = stack().await;
+    let catalogue = stack
+        .ok(&stack.admin, Method::GET, "/api/templates", None)
+        .await;
+    let n8n = catalogue
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "n8n")
+        .unwrap();
+    assert_eq!(n8n["containers"], 2);
+    assert_eq!(n8n["recommended_units"], 8);
+    for template in catalogue.as_array().unwrap() {
+        assert!(template["containers"].as_u64().unwrap() >= 1, "{template}");
+        assert!(
+            template["recommended_units"].as_u64().unwrap()
+                >= template["containers"].as_u64().unwrap(),
+            "{template}"
+        );
+    }
 }

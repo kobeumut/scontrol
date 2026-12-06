@@ -35,9 +35,14 @@ impl Owned {
 }
 
 pub async fn owned(state: &AppState, user_id: Uuid) -> ApiResult<Owned> {
+    // A service belongs to the owner of its project: that is who pays for
+    // it and whose deletion must take it down, not whoever created it.
     let (sites, services): (i64, i64) = sqlx::query_as(
         "SELECT (SELECT COUNT(*) FROM sites WHERE owner_user_id = $1),
-                (SELECT COUNT(*) FROM compose_projects WHERE owner_user_id = $1)",
+                (SELECT COUNT(*) FROM compose_projects c
+                   JOIN environments e ON e.id = c.environment_id
+                   JOIN projects p ON p.id = e.project_id
+                  WHERE p.owner_user_id = $1)",
     )
     .bind(user_id)
     .fetch_one(&state.db)
@@ -63,7 +68,9 @@ pub async fn purge(state: &AppState, user_id: Uuid, actor: Uuid) -> ApiResult<Pu
 
     let services: Vec<(Uuid,)> = sqlx::query_as(
         "SELECT c.id FROM compose_projects c
-         WHERE c.owner_user_id = $1
+         JOIN environments e ON e.id = c.environment_id
+         JOIN projects p ON p.id = e.project_id
+         WHERE p.owner_user_id = $1
            AND NOT EXISTS (SELECT 1 FROM preview_deployments p WHERE p.preview_project_id = c.id)
          ORDER BY c.created_at",
     )

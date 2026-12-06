@@ -996,6 +996,10 @@ pub struct DeploymentInfo {
     /// keeps its pinned images, so it can be rolled back to.
     #[serde(default)]
     pub rollback_available: bool,
+    /// The image this deployment ran instead of the service's own (a
+    /// deploy token asked for another tag or digest of the same image).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_override: Option<String>,
 }
 
 /// What the agent reports after a successful Compose deployment.

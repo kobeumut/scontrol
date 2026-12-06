@@ -1,6 +1,6 @@
 import { FormEvent, useState } from 'react';
 import {
-  AccessMe, api, AvailablePools, BillingSettings, Credit, decimalText, formatMicros, formatMinor, formatTime,
+  AccessMe, api, ApiError, AvailablePools, BillingSettings, Credit, decimalText, formatMicros, formatMinor, formatTime,
   HOURS_PER_MONTH, holdsGlobally, ManagedAccount, parseDecimal, Plan, Pool, useApi,
 } from './api';
 import { ErrorLine, StateView, useAction } from './ui';
@@ -30,6 +30,7 @@ function Accounts({ isAdmin, plans, settings, onChanged }: {
   const accounts = { ...list, reload: () => { list.reload(); onChanged(); } };
   const [creating, setCreating] = useState(false);
   const [crediting, setCrediting] = useState<ManagedAccount>();
+  const [message, setMessage] = useState<string>();
   const action = useAction();
   const money = (minor: number) => formatMinor(minor, settings.currency, settings.minor_decimals);
   const resellers = (accounts.data ?? []).filter((a) => a.account_kind === 'reseller');
@@ -58,9 +59,31 @@ function Accounts({ isAdmin, plans, settings, onChanged }: {
       `Suspend ${a.username}? They are signed out and cannot sign in, use API keys or reserve resources${a.account_kind === 'reseller' ? ', and neither can their customers' : ''}. Running services keep running and keep being billed.`)) return;
     patch(a, { suspended: !a.suspended });
   };
+  /** A reseller's customer keeps a plan while it runs services: without one they would be billed at nothing. */
+  const needsPlan = (a: ManagedAccount) => a.account_kind === 'customer' && a.plan_id !== null && a.services > 0
+    && (isAdmin ? resellers.some((r) => r.id === a.parent_user_id) : true);
   const remove = (a: ManagedAccount) => {
     if (!window.confirm(`Delete ${a.username}? This cannot be undone.`)) return;
-    action.run(async () => { await api(`/customers/${a.id}`, { method: 'DELETE' }); accounts.reload(); });
+    setMessage(undefined);
+    action.run(async () => {
+      try {
+        await api(`/customers/${a.id}`, { method: 'DELETE' });
+      } catch (error) {
+        // The account still runs something: offer to close it with all of
+        // it, after the username is typed. A reseller with customers is
+        // refused either way.
+        if (!(error instanceof ApiError && error.status === 409 && /delete them first/.test(error.message)) || a.customers > 0) throw error;
+        const typed = window.prompt(
+          `${a.username} still has ${a.projects} project(s) and ${a.services} service(s). Closing the account deletes all of them: `
+          + 'containers and volumes data are removed from their servers and billing of its units stops. '
+          + `Type ${a.username} to close the account with everything it runs.`);
+        if (typed === null) return;
+        if (typed.trim() !== a.username) throw new Error('The username did not match; nothing was deleted.');
+        const closed = await api<{ services: string[]; sites: string[]; projects: number }>(`/customers/${a.id}?delete_resources=true`, { method: 'DELETE' });
+        setMessage(`Closed ${a.username} with ${closed.services.length} service(s) and ${closed.projects} project(s).`);
+      }
+      accounts.reload();
+    });
   };
 
   return <section className="panel">
@@ -71,12 +94,13 @@ function Accounts({ isAdmin, plans, settings, onChanged }: {
     <p className="hint">{isAdmin
       ? 'A reseller manages its own customers, plans and prices inside the pools you open to it under Pools, and never sees another reseller. Customers you create here belong to the platform and use the platform plans below.'
       : 'Your customers sign in to this panel and see only their own projects. A customer needs a plan before it can create anything; the plan sets its quota, pools and price.'}
-      {' '}An account that still owns projects or services cannot be deleted.</p>
+      {' '}Deleting an account that still owns projects or services closes it with all of them, after you type its name.</p>
     {creating && <CreateAccount isAdmin={isAdmin} plans={plans} resellers={resellers}
       onCreated={() => { setCreating(false); accounts.reload(); }} />}
     {crediting && <AddCredit account={crediting} settings={settings} onDone={() => { setCrediting(undefined); accounts.reload(); }} />}
     <StateView state={accounts} />
     <ErrorLine error={action.error} />
+    {message && <p className="state" role="status">{message}</p>}
     {accounts.data?.length === 0 && <p className="state">No accounts yet.</p>}
     {accounts.data && accounts.data.length > 0 && <table><thead><tr>
       <th>Account</th><th>Plan</th><th>In use</th><th>Credit limit</th><th />
@@ -89,8 +113,9 @@ function Accounts({ isAdmin, plans, settings, onChanged }: {
           <div className="small muted">{a.email}{isAdmin && a.account_kind === 'customer' && resellers.some((r) => r.id === a.parent_user_id) ? ` · customer of ${a.parent_username}` : ''}</div></td>
         <td>{a.account_kind === 'reseller' ? <span className="muted small">{a.customers} customers</span>
           : <select aria-label={`Plan of ${a.username}`} value={a.plan_id ?? ''} disabled={action.busy}
+              title={needsPlan(a) ? `${a.username} runs ${a.services} service(s): without a plan they would be billed at nothing while you pay wholesale. Delete them first, or pick another plan.` : undefined}
               onChange={(e) => patch(a, { plan_id: e.target.value || null })}>
-            <option value="">no plan</option>
+            <option value="" disabled={needsPlan(a)}>{needsPlan(a) ? 'no plan (services still run)' : 'no plan'}</option>
             {plansFor(a).map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
           </select>}</td>
         <td className="small">{a.units} units · {a.services} services · {a.projects} projects</td>

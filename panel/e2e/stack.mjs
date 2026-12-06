@@ -6,7 +6,7 @@
 // `node stack.mjs` keeps the stack running until Ctrl-C (for manual browser
 // testing); Playwright uses `startStack` through global-setup.
 import { spawn, execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync, openSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, openSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -94,8 +94,38 @@ export async function startStack() {
       databaseUrl = `postgres://scontrol:scontrol@127.0.0.1:${PORTS.postgres}/postgres`;
     }
 
+    // E2E_REAL_AGENT=1: the real `panel-agent` (built with `--features
+    // docker`) against the local Docker daemon, unprivileged, with every
+    // path it writes under the stack directory, as `real-docker/smoke.mjs`
+    // does. Deployments and templates then really run; Nginx, certbot,
+    // systemd and UFW are not available this way, so domains, HTTPS,
+    // scheduled jobs and the firewall stay out.
     const socket = join(dir, 'agent.sock');
-    run('agent', findBinary('scontrol-mock-agent'), [socket]);
+    if (process.env.E2E_REAL_AGENT) {
+      for (const sub of ['sites', 'docker', 'static', 'acme', 'letsencrypt', 'systemd',
+        'nginx/sites-available', 'nginx/sites-enabled', 'nginx/stream', 'nginx/vhost']) {
+        mkdirSync(join(dir, sub), { recursive: true });
+      }
+      const config = join(dir, 'agent.toml');
+      writeFileSync(config, [
+        `socket_path = "${socket}"`,
+        `sites_root = "${join(dir, 'sites')}"`,
+        `docker_projects_root = "${join(dir, 'docker')}"`,
+        `static_sites_root = "${join(dir, 'static')}"`,
+        `acme_webroot = "${join(dir, 'acme')}"`,
+        `letsencrypt_live_dir = "${join(dir, 'letsencrypt')}"`,
+        `systemd_unit_dir = "${join(dir, 'systemd')}"`,
+        `nginx_sites_available = "${join(dir, 'nginx/sites-available')}"`,
+        `nginx_sites_enabled = "${join(dir, 'nginx/sites-enabled')}"`,
+        `nginx_stream_dir = "${join(dir, 'nginx/stream')}"`,
+        `nginx_vhost_secrets_dir = "${join(dir, 'nginx/vhost')}"`,
+        `nginx_stats_log = "${join(dir, 'nginx/access.json.log')}"`,
+        '',
+      ].join('\n'));
+      run('agent', findBinary('panel-agent'), ['--config', config]);
+    } else {
+      run('agent', findBinary('scontrol-mock-agent'), [socket]);
+    }
 
     // Fixed keys keep sessions valid if panel-api is restarted by hand.
     const key = Buffer.alloc(32, 7).toString('base64');
@@ -119,7 +149,9 @@ export async function startStack() {
     const bootstrap = await fetch(`http://127.0.0.1:${PORTS.api}/api/auth/bootstrap-admin`, {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(ADMIN),
     });
-    if (!bootstrap.ok) throw new Error(`bootstrap-admin failed: ${bootstrap.status} ${await bootstrap.text()}`);
+    // 403: the database (E2E_DATABASE_URL) already has its admin; keep it.
+    if (bootstrap.status === 403) console.error('[e2e] the database already has an admin; keeping its accounts');
+    else if (!bootstrap.ok) throw new Error(`bootstrap-admin failed: ${bootstrap.status} ${await bootstrap.text()}`);
     return { dir, stop, databaseUrl };
   } catch (error) {
     await stop();

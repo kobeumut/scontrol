@@ -48,7 +48,10 @@ test('a service opts in to its environment\'s database network', async () => {
   const stored = await (await page.request.get(`/api/compose-projects/${id}/shared-network`)).json();
   expect(stored).toMatchObject({ joined: true, always: false, supported: true });
   expect(stored.network).toMatch(/^scontrol-env-[0-9a-f]{32}$/);
+  // The box flips at once; the setting is stored when the request has answered.
+  const left = page.waitForResponse((r) => r.url().endsWith(`/api/compose-projects/${id}/shared-network`) && r.request().method() === 'PUT');
   await join.uncheck();
+  expect((await left).ok()).toBe(true);
   await expect(join).not.toBeChecked();
   expect((await (await page.request.get(`/api/compose-projects/${id}/shared-network`)).json()).joined).toBe(false);
 });
@@ -562,7 +565,10 @@ test.describe('pull request previews', () => {
     await save.click();
     await expect(save).toBeEnabled();
     git.once('dialog', (d) => { expect(d.message()).toContain('removes every preview'); return d.accept(); });
+    // The button is disabled while the request runs; reloading before it answers would abort it.
+    const saved = git.waitForResponse((r) => /\/api\/compose-projects\/[^/]+\/previews$/.test(r.url()) && r.request().method() === 'PUT');
     await save.click();
+    expect((await saved).ok()).toBe(true);
     await expect(save).toBeDisabled();
     await reopen();
     await expect(git.getByLabel('enabled', { exact: true })).not.toBeChecked();
